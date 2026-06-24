@@ -1,0 +1,38 @@
+---
+# Example: Copy a secret value from another secret
+# This demonstrates the copy generator for replicating values from existing secrets.
+#
+# Prerequisites:
+#   - A source secret "source-database-secret" must exist in the same namespace
+#   - The copy generator can only access namespaces listed in policy.allowCopyFrom
+#
+# The generated secret will contain:
+#   - key: db-password
+#     value: <copied from source-database-secret/password>
+#
+# Use cases:
+#   - Replicating credentials across applications
+#   - Centralizing secret management
+#   - Cross-service credential sharing within policy constraints
+apiVersion: secretfactory.io/v1alpha1
+kind: SecretClaim
+metadata:
+  name: application-database-credentials
+  namespace: default
+spec:
+  secretName: application-database-secret
+  secretType: Opaque
+  policy:
+    # Allow copying from secrets within the current namespace
+    allowCopyFrom:
+      - default
+    # Only create this secret if it doesn't already exist
+    createMode: IfNotExists
+  keys:
+    # Copy the password key from an existing secret
+    - name: db-password
+      generator:
+        copy:
+          name: source-database-secret
+          namespace: default
+          key: password

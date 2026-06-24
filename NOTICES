@@ -1,0 +1,136 @@
+SecretFactory
+Copyright 2026 Quxyzzy
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+---
+
+This product includes software from the following third-party projects,
+which are distributed under their own licenses as noted below.
+
+The compiled binary distributed as a container image bundles these
+dependencies. Their license texts are reproduced here in compliance
+with the Apache License 2.0 attribution requirements.
+
+---
+
+## Apache License 2.0
+
+The following dependencies are licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0):
+
+- sigs.k8s.io/controller-runtime — Copyright The Kubernetes Authors
+- sigs.k8s.io/secrets-store-csi-driver — Copyright The Kubernetes Authors
+- k8s.io/api — Copyright The Kubernetes Authors
+- k8s.io/apimachinery — Copyright The Kubernetes Authors
+- k8s.io/client-go — Copyright The Kubernetes Authors
+- k8s.io/apiextensions-apiserver — Copyright The Kubernetes Authors
+- k8s.io/kube-openapi — Copyright The Kubernetes Authors
+- k8s.io/utils — Copyright The Kubernetes Authors
+- k8s.io/klog/v2 — Copyright The Kubernetes Authors
+- sigs.k8s.io/yaml — Copyright The Kubernetes Authors
+- sigs.k8s.io/json — Copyright The Kubernetes Authors
+- sigs.k8s.io/structured-merge-diff — Copyright The Kubernetes Authors
+- github.com/prometheus/client_golang — Copyright The Prometheus Authors
+- github.com/prometheus/client_model — Copyright The Prometheus Authors
+- github.com/prometheus/common — Copyright The Prometheus Authors
+- github.com/prometheus/procfs — Copyright The Prometheus Authors
+- google.golang.org/grpc — Copyright Google LLC
+- google.golang.org/protobuf — Copyright Google LLC
+- google.golang.org/genproto — Copyright Google LLC
+- github.com/go-logr/logr — Copyright The logr Authors
+- github.com/go-logr/zapr — Copyright The logr Authors
+- go.uber.org/zap — Copyright Uber Technologies, Inc.
+- go.uber.org/multierr — Copyright Uber Technologies, Inc.
+- github.com/fsnotify/fsnotify — Copyright The fsnotify Authors
+- github.com/spf13/pflag — Copyright The pflag Authors
+- gomodules.xyz/jsonpatch/v2 — Copyright The jsonpatch Authors
+- gopkg.in/yaml.v3 (Apache portions) — Copyright Canonical Ltd.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use these files except in compliance with the License.
+   You may obtain a copy of the License at
+
+       https://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+---
+
+## BSD 3-Clause License
+
+The following dependencies are licensed under the BSD 3-Clause License:
+
+- golang.org/x/net — Copyright The Go Authors
+- golang.org/x/sys — Copyright The Go Authors
+- golang.org/x/text — Copyright The Go Authors
+- golang.org/x/oauth2 — Copyright The Go Authors
+- golang.org/x/sync — Copyright The Go Authors
+- golang.org/x/time — Copyright The Go Authors
+- golang.org/x/term — Copyright The Go Authors
+- github.com/google/uuid — Copyright Google Inc.
+- github.com/google/go-cmp — Copyright Google Inc.
+- github.com/munnerz/goautoneg — Copyright the goautoneg Authors
+- gopkg.in/inf.v0 — Copyright Péter Surján
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation
+      and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its contributors
+      may be used to endorse or promote products derived from this software
+      without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+---
+
+## MIT License
+
+The following dependencies are licensed under the MIT License:
+
+- github.com/robfig/cron/v3 — Copyright Rob Figueiredo
+- github.com/stretchr/testify — Copyright Testify Contributors
+- gopkg.in/yaml.v3 (MIT portions) — Copyright Canonical Ltd.
+- github.com/json-iterator/go — Copyright json-iterator
+- github.com/modern-go/concurrent — Copyright modern-go
+- github.com/modern-go/reflect2 — Copyright modern-go
+- github.com/fxamacker/cbor/v2 — Copyright Faye Amacker
+- github.com/josharian/intern — Copyright Josh Bleecher Snyder
+- github.com/mailru/easyjson — Copyright Mailru
+- github.com/x448/float16 — Copyright Montgomery Edwards
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.

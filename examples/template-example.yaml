@@ -1,0 +1,50 @@
+---
+# Example: Generate templated credentials
+# This demonstrates the template generator for creating derived values from other keys.
+#
+# The generated secret will contain:
+#   - key: username
+#     value: <16-character password as username>
+#   - key: password
+#     value: <32-character complex password>
+#   - key: connection-string
+#     value: "user=<username>;password=<password>"
+#
+# Use cases:
+#   - Database connection strings
+#   - Application configuration files
+#   - Service manifests with embedded credentials
+apiVersion: secretfactory.io/v1alpha1
+kind: SecretClaim
+metadata:
+  name: database-credentials
+  namespace: default
+spec:
+  secretName: database-credentials-secret
+  secretType: Opaque
+  keys:
+    # Generate a username
+    - name: username
+      generator:
+        password:
+          length: 16
+          includeUppercase: true
+          includeLowercase: true
+          includeNumbers: true
+          includeSymbols: false
+          excludeCharacters: ""
+    # Generate a password
+    - name: password
+      generator:
+        password:
+          length: 32
+          includeUppercase: true
+          includeLowercase: true
+          includeNumbers: true
+          includeSymbols: true
+          excludeCharacters: "O0Il1"
+    # Create a connection string from the generated username and password
+    - name: connection-string
+      generator:
+        template:
+          template: "user={{.username}};password={{.password}}"

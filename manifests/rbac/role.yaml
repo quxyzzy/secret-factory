@@ -1,0 +1,51 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - secretfactory.io
+  resources:
+  - secretclaims
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - secretfactory.io
+  resources:
+  - secretclaims/status
+  - secretclasses/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - secretfactory.io
+  resources:
+  - secretclasses
+  verbs:
+  - get
+  - list
+  - watch

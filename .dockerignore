@@ -1,0 +1,12 @@
+.git
+.github
+deploy
+docs
+examples
+hack
+scripts
+manifests
+kustomization.yaml
+LICENSE
+README.md
+Makefile

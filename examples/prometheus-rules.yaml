@@ -1,0 +1,110 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: secretfactory-alerts
+  # Deploy to the namespace your Prometheus operator watches for rules,
+  # typically the monitoring namespace (e.g. monitoring, prometheus, observability).
+  namespace: secretfactory-system
+spec:
+  groups:
+    - name: secretfactory.rules
+      interval: 30s
+      rules:
+        - alert: SecretFactoryReconcileFailures
+          expr: |
+            rate(secretfactory_secrets_total{status="error"}[5m]) > 0.1
+          for: 10m
+          labels:
+            severity: warning
+            component: secretfactory
+          annotations:
+            summary: "SecretFactory reconciliation error rate elevated"
+            description: |
+              SecretFactory is experiencing reconciliation errors.
+              Error rate: {{ $value | humanize }}errors/sec
+              Namespace: {{ $labels.namespace | default "N/A" }}
+            runbook_url: https://github.com/quxyzzy/secret-factory#troubleshooting
+
+        - alert: SecretFactorySecretMissing
+          expr: |
+            count(
+              kube_secretclaim_info
+              and on (namespace, secretname)
+              group_left
+              (1 - kube_secret_info)
+            ) > 0
+          for: 5m
+          labels:
+            severity: critical
+            component: secretfactory
+          annotations:
+            summary: "SecretFactory managed secret is missing"
+            description: |
+              A secret managed by SecretFactory has been deleted or is inaccessible.
+              Count: {{ $value }}
+              This may indicate accidental deletion or policy violations.
+            runbook_url: https://github.com/quxyzzy/secret-factory#troubleshooting
+
+        - alert: SecretFactoryHighLatency
+          expr: |
+            histogram_quantile(
+              0.95,
+              rate(secretfactory_reconcile_duration_seconds_bucket[5m])
+            ) > 5
+          for: 15m
+          labels:
+            severity: warning
+            component: secretfactory
+          annotations:
+            summary: "SecretFactory reconciliation latency is high"
+            description: |
+              P95 reconciliation duration is {{ $value | humanizeDuration }}
+              Baseline should be <1s for most operations.
+              High latency may indicate API server pressure or slow generator operations.
+            runbook_url: https://github.com/quxyzzy/secret-factory#troubleshooting
+
+        - alert: SecretFactoryControllerDown
+          expr: |
+            kube_deployment_status_replicas_available{
+              namespace="secretfactory-system",
+              deployment="secretfactory-controller-manager"
+            } == 0
+          for: 2m
+          labels:
+            severity: critical
+            component: secretfactory
+          annotations:
+            summary: "SecretFactory controller is down"
+            description: |
+              The SecretFactory controller has no available replicas.
+              New secrets cannot be created or managed.
+            runbook_url: https://github.com/quxyzzy/secret-factory#troubleshooting
+
+        - alert: SecretFactoryAccessDeniedSpike
+          expr: |
+            rate(secretfactory_provider_mounts_total{outcome="denied"}[5m]) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+            component: secretfactory-provider
+          annotations:
+            summary: "SecretFactory CSI provider access denial rate elevated"
+            description: |
+              Multiple CSI mount requests are being denied by SPIFFE access policy.
+              Denial rate: {{ $value | humanize }}req/sec
+              This may indicate a misconfigured SecretBinding or an unauthorized workload.
+            runbook_url: https://github.com/quxyzzy/secret-factory#csi-mount-denied
+
+        - alert: SecretFactoryGeneratorErrors
+          expr: |
+            rate(secretfactory_generator_errors_total[5m]) > 0
+          for: 10m
+          labels:
+            severity: warning
+            component: secretfactory
+          annotations:
+            summary: "SecretFactory generator errors detected"
+            description: |
+              Generator type: {{ $labels.type }}
+              Error rate: {{ $value | humanize }}errors/sec
+            runbook_url: https://github.com/quxyzzy/secret-factory#secret-not-created

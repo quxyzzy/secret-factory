@@ -1,0 +1,26 @@
+---
+# Example: Generate a 64-byte base64-encoded random token
+# This demonstrates the random generator for creating cryptographically secure tokens.
+#
+# The generated secret will contain:
+#   - key: api-token
+#     value: <64 random bytes, base64 encoded>
+#
+# Use cases:
+#   - API tokens
+#   - Service credentials
+#   - TLS certificates seeds
+apiVersion: secretfactory.io/v1alpha1
+kind: SecretClaim
+metadata:
+  name: api-token
+  namespace: default
+spec:
+  secretName: api-token-secret
+  secretType: Opaque
+  keys:
+    - name: api-token
+      generator:
+        random:
+          length: 64
+          encoding: base64
