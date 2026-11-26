@@ -83,7 +83,9 @@ jobs:
       - name: Generate CycloneDX SBOM
         env:
           SYFT_REGISTRY_AUTH_AUTHORITY: ghcr.io
-          SYFT_REGISTRY_AUTH_USERNAME: ${{ github.actor }}
+          # syft redacts this value everywhere in the SBOM, so it must not be the
+          # account name, which is part of module paths. ghcr accepts any username.
+          SYFT_REGISTRY_AUTH_USERNAME: x-access-token
           SYFT_REGISTRY_AUTH_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           REF: ghcr.io/${{ github.repository_owner }}/secret-factory@${{ needs.build.outputs.digest }}
         run: |
@@ -91,6 +93,7 @@ jobs:
             -e SYFT_REGISTRY_AUTH_AUTHORITY -e SYFT_REGISTRY_AUTH_USERNAME -e SYFT_REGISTRY_AUTH_PASSWORD \
             "$SYFT_IMAGE" "registry:$REF" -o cyclonedx-json > sbom.cdx.json
           test -s sbom.cdx.json
+          ! grep -qF '*******' sbom.cdx.json
       - uses: actions/upload-artifact@v4
         with:
           name: sbom
