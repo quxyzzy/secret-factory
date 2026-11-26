@@ -2,6 +2,17 @@
 
 A Kubernetes operator for declarative secret generation and management.
 
+## TL;DR
+
+You describe the secret you need in a `SecretClaim`, and SecretFactory creates and maintains the Kubernetes `Secret`. No bootstrap Jobs, no hand-run scripts, and no secret values in Git.
+
+- **Sources:** random bytes, passwords, templates, copies of other Secrets, OpenBao KV reads, and OAuth2/OIDC dynamic client registration.
+- **Lifecycle:** create-once or continuous reconciliation, scheduled or manual rotation, and automatic refresh when a copy source changes.
+- **Guardrails:** cross-namespace copies, OpenBao paths and registration providers are governed by operator-side policy that a claim author cannot widen.
+- **Delivery:** ordinary Kubernetes Secrets, or files mounted through an optional Secrets Store CSI Driver provider.
+- **Install:** `kubectl apply -k "github.com/quxyzzy/secret-factory?ref=v0.7.1"`
+- **Status:** the API is `v1alpha1` and may change between releases.
+
 ## Overview
 
 SecretFactory automates the creation and lifecycle management of cluster-internal secrets that don't require human intervention. It replaces bootstrap Jobs and imperative scripts with declarative `SecretClaim` resources.
@@ -11,39 +22,39 @@ Instead of embedding secret generation in application deployments or relying on 
 - **Reproducible deployments**: Secrets are generated consistently across environments
 - **Simplified operations**: No more bootstrap Jobs or manual secret rotation scripts
 - **Auditable**: Full event tracking and status visibility for all secret operations
-- **Flexible**: Support for generated tokens, complex passwords, templated configs, and cross-secret copying
+- **Flexible**: Support for generated values, templated configs, cross-secret copying, and external sources
 
 ## Key Features
 
 - **Declarative secret generation** via `SecretClaim` CRD
-- **Multiple generator types**: random tokens, complex passwords, templates, and cross-secret copying
-- **Reusable generator templates** via `SecretClass` CRD
+- **Multiple generator types**: random tokens, passwords, templates, cross-secret copying, OpenBao KV, and OIDC dynamic client registration
+- **Reusable generator definitions** via the `SecretClass` CRD
 - **Idempotent by default**: `IfNotExists` mode prevents accidental secret rotation
 - **Automatic rotation**: time-based (`maxAge`) or cron `schedule`, with manual trigger annotation
-- **SPIFFE-based access control**: `SecretBinding` CRD + Secrets Store CSI Driver provider for cryptographically-verified secret mounts
-- **Policy enforcement**: namespace allowlists and copy-source restrictions
+- **CSI delivery**: a Secrets Store CSI Driver provider, with `SecretBinding` allowlists keyed by SPIFFE-format workload IDs
+- **Policy enforcement**: namespace allow and deny lists, plus server-side copy, OpenBao and registration policy
 - **Full observability**: Kubernetes events, status conditions, and Prometheus metrics
-- **Secure by default**: Immutability support, no plaintext logs, RBAC-gated access
+- **Hardened defaults**: non-root containers, authenticated controller metrics, no secret values in logs, status or events
 
 ## Quick Start
 
 ### 1. Install SecretFactory
 
-**Option A — plain manifest (quickest):**
+**Option A: plain manifest (quickest)**
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/quxyzzy/secret-factory/main/deploy/install.yaml
+kubectl apply -f https://raw.githubusercontent.com/quxyzzy/secret-factory/v0.7.1/deploy/install.yaml
 ```
 
-**Option B — kustomize (recommended for GitOps/overlay workflows):**
+**Option B: kustomize (recommended for GitOps and overlay workflows)**
 
 ```bash
-kubectl apply -k github.com/quxyzzy/secret-factory
+kubectl apply -k "github.com/quxyzzy/secret-factory?ref=v0.7.1"
 ```
 
-Pin to a specific release by appending `?ref=v0.3.3` to either URL.
+Both options deploy the controller and the provider DaemonSet in the `secretfactory-system` namespace. The namespace is labelled for the `privileged` Pod Security level because the provider uses a `hostPath` volume for its CSI socket.
 
-Both options deploy the SecretFactory controller and provider DaemonSet in the `secretfactory-system` namespace.
+OpenBao and the Secrets Store CSI Driver are only needed for the features that use them.
 
 > A Helm chart is not yet provided. Contributions welcome.
 
@@ -84,8 +95,8 @@ kubectl apply -f my-api-token.yaml
 
 ```bash
 $ kubectl get secretclaim my-api-token
-NAME             READY   AGE
-my-api-token     True    2s
+NAME           SECRET NAME           SECRET TYPE   READY   AGE
+my-api-token   my-api-token-secret   Opaque        True    2s
 
 $ kubectl get secret my-api-token-secret -o jsonpath='{.data.token}' | base64 -d
 # Outputs your randomly generated 64-byte token
@@ -93,7 +104,9 @@ $ kubectl get secret my-api-token-secret -o jsonpath='{.data.token}' | base64 -d
 
 ## Generator Types
 
-SecretFactory provides four types of generators. Each `key` in a secret requires exactly one generator.
+SecretFactory provides six generators. Each key takes exactly one, either inline (`generator`) or through a `secretClass`.
+
+`random`, `password` and `dcrClient` values are generated once and then kept until the claim rotates. `template`, `copy` and `bao` values are re-evaluated on each `Always` reconcile.
 
 ### Random Generator
 
@@ -152,9 +165,9 @@ Generates values by substituting placeholders with other keys from the same clai
 **Use cases**: Connection strings, configuration files, URLs with embedded credentials
 
 **Configuration**:
-- `template` (required): Template string with `{{.KeyName}}` placeholders
+- `template` (required, up to 16 KiB): Template string with `{{.keyName}}` or `{{ .keyName }}` placeholders
 
-Keys are resolved in dependency order automatically; circular references are rejected.
+This is plain substitution, not Go `text/template`: conditionals, loops and functions are not supported, and referencing an unknown key is an error. Rendered output is capped at 1 MiB. Keys are resolved in dependency order automatically; circular references are rejected.
 
 **Example**:
 
@@ -187,7 +200,7 @@ Copies a key value from another existing Kubernetes secret.
 - `name` (required): Name of the source secret
 - `key` (required): Key within the source secret to copy
 
-**Security**: The source namespace must be listed in `spec.policy.allowCopyFrom`.
+**Security**: Copying within the claim's own namespace is always allowed. Copying from another namespace must be granted in the operator configuration (see [Operator Policy](#operator-policy)). A claim's `spec.policy.allowCopyFrom` can only narrow that grant, never widen it.
 
 **Example**:
 
@@ -195,7 +208,7 @@ Copies a key value from another existing Kubernetes secret.
 spec:
   secretName: application-database-secret
   policy:
-    allowCopyFrom:
+    allowCopyFrom:            # optional, narrows the operator policy
       - shared-secrets
   keys:
     - name: db-password
@@ -206,9 +219,50 @@ spec:
           key: password
 ```
 
+### Bao Generator
+
+Reads one field from an OpenBao KV secret. The controller logs in with OpenBao's Kubernetes auth method, using a short-lived projected ServiceAccount token (audience `vault`).
+
+**Configuration**:
+- `path` (required): API path, for example `kv/data/myapp/config`. KV v2 responses are unwrapped automatically.
+- `key` (required): Field name within that secret
+
+```yaml
+keys:
+  - name: api-key
+    generator:
+      bao:
+        path: kv/data/myapp/config
+        key: api-key
+```
+
+Set `bao.address`, `bao.role` and, for a private CA, `bao.caCertPath` (with the CA bundle mounted into the pod) in the operator configuration.
+
+### DCR Client Generator
+
+Registers an OAuth2/OIDC client using Dynamic Client Registration (RFC 7591) and stores a JSON object containing `client_id` and `client_secret`.
+
+**Configuration**:
+- `provider` (required): Name of a provider defined in the operator configuration. Claims cannot supply a URL.
+- `clientName` (required): Display name of the client
+- `redirectURIs`, `grantTypes` (optional)
+
+```yaml
+keys:
+  - name: oidc-client
+    generator:
+      dcrClient:
+        provider: my-idp
+        clientName: myapp
+        redirectURIs:
+          - https://myapp.example.com/callback
+```
+
+The provider's registration token is read from OpenBao, so this generator requires OpenBao. Rotating the claim registers a new client; old clients are not deleted at the provider.
+
 ## SecretClass
 
-`SecretClass` is a cluster-internal reusable generator template. Instead of repeating the same generator config across multiple claims, define it once as a `SecretClass` and reference it by name.
+`SecretClass` is a namespaced, reusable generator definition. Instead of repeating the same generator config across multiple claims, define it once and reference it by name. A claim can only use a `SecretClass` from its own namespace.
 
 ```yaml
 apiVersion: secretfactory.io/v1alpha1
@@ -237,55 +291,88 @@ spec:
     - name: client-secret
       secretClass:
         name: oauth2-client-secret
-        # namespace: default  # optional, defaults to claim's namespace
 ```
 
 `secretClass` and `generator` are mutually exclusive on a key.
 
-## Policy Configuration
+## Operator Policy
+
+Administrators control what claims may do through the `secretfactory-config` ConfigMap in `secretfactory-system`. Policy is keyed by the namespace of the claim. See `manifests/configmap.yaml` for the commented defaults.
+
+```yaml
+allowedNamespaces: []        # empty = every namespace that is not denied
+deniedNamespaces: [kube-system, kube-public, kube-node-lease, secretfactory-system]
+refreshInterval: 1h          # re-read interval for Always claims with bao or copy keys
+policy:
+  copy:                      # claim namespace -> extra source namespaces
+    myapp: [shared-secrets]
+  bao:
+    defaultPathPrefix: "kv/data/{namespace}/"   # "" disables the default grant
+    paths:                   # extra grants; a trailing "/" means prefix, otherwise exact
+      myapp: [kv/data/common/smtp]
+  dcr:
+    providers:
+      - name: my-idp
+        url: https://auth.example.com           # must be https
+        registrationPath: /application/o/register/
+        tokenBaoPath: kv/data/sso/dcr
+        tokenBaoKey: token
+        allowedNamespaces: [myapp]              # empty = no namespace may use it
+```
+
+The controller reads this file at startup. Restart the controller and the provider after changing it.
+
+By default, claims in a namespace may read `kv/data/<namespace>/` in OpenBao. The `auth/`, `sys/`, `identity/` and `cubbyhole/` paths are always refused. The OpenBao policy attached to the operator's role is the outer limit, so keep it as narrow as possible.
+
+### Who can do what
+
+- Permission to create a `SecretClaim` in a namespace lets its holder copy any Secret in that namespace into a new one, and read every OpenBao path that policy grants to the namespace. Grant it as you would grant permission to read Secrets.
+- Permission to create a `SecretBinding` in a namespace is equivalent to permission to read every Secret in it (see [CSI Access Control](#spiffe-based-access-control)).
+- The controller's ServiceAccount can read and write Secrets cluster-wide, and the provider's can read them cluster-wide. Treat `secretfactory-system` as a privileged namespace.
+
+## Secret Lifecycle
 
 ### CreateMode
 
 Controls how the controller behaves when the secret already exists:
 
-- **`IfNotExists`** (default): Only create the secret once. Subsequent reconciliations are no-ops.
+- **`IfNotExists`** (default): Create the secret once and leave its data alone afterwards. A pre-existing Secret that SecretFactory does not manage is left untouched, and the claim reports `SecretExistsUnmanaged`.
+- **`Always`**: Reconcile data and metadata whenever they drift. Existing `random`, `password` and `dcrClient` values are reused, so this mode is for self-healing, not rotation. Claims with `copy` or `bao` keys are refreshed every `refreshInterval`, and a change to a copy source triggers an immediate refresh.
 
-- **`Always`**: Reconcile labels and content to match the claim spec whenever they drift. For non-deterministic generators (`random`, `password`), existing values are reused rather than regenerated — this mode is for self-healing, not rotation. Use `spec.rotation` for periodic rotation.
-
-**Example — self-healing credentials**:
+SecretFactory never takes over a Secret that another owner controls or that it did not create. Such claims report `SecretNotOwned`.
 
 ```yaml
 spec:
+  secretName: managed-credentials
   policy:
     createMode: Always
-  secretName: managed-credentials
 ```
 
 ### Immutability
 
-Mark secrets as immutable to prevent modification after creation:
-
 ```yaml
 spec:
-  immutable: true
   secretName: immutable-token
+  immutable: true
 ```
 
-Once set, the secret cannot be updated even with `createMode: Always`. SecretFactory marks the claim ready and skips all further writes.
+An immutable Secret cannot be updated, including by rotation. The claim stays ready and reports `Immutable`.
 
-### Copy Restrictions
+### Secret Metadata
 
-`allowCopyFrom` restricts which namespaces the copy generator can read from:
+Add labels and annotations to the generated Secret:
 
 ```yaml
 spec:
-  policy:
-    allowCopyFrom:
-      - shared-secrets
-      - infrastructure
+  secretName: app-db-client
+  secretMetadata:
+    labels:
+      cnpg.io/reload: "true"
 ```
 
-Copy operations referencing any other namespace will fail with `PolicyViolation`.
+Metadata is additive: removing an entry from the claim does not remove it from an existing Secret. The `secretfactory.io/` prefix is reserved.
+
+The secret type (`spec.secretType`) cannot be changed after creation.
 
 ## Rotation
 
@@ -317,7 +404,7 @@ kubectl annotate secretclaim <name> -n <ns> secretfactory.io/rotate=now --overwr
 
 The annotation is automatically cleared after the rotation completes.
 
-**Note for pre-existing secrets**: If you add `spec.rotation` to a claim whose secret already exists, automatic rotation does not start until you run the manual trigger above once to bootstrap the `lastRotation` timestamp.
+If you add `spec.rotation` to a claim whose Secret already exists, the schedule is measured from the time the controller first sees the rotation spec. `maxAge` must be at least `1h`. The manual trigger also works on claims without `spec.rotation`.
 
 ### Rotation Status
 
@@ -340,12 +427,16 @@ SecretFactory does not automatically restart workloads after rotation. Consumers
 
 ## SPIFFE-Based Access Control
 
-SecretFactory includes a [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/) provider that enables pods to mount secrets via CSI volumes with SPIFFE identity verification. Access is controlled by `SecretBinding` resources rather than namespace-level RBAC.
+SecretFactory includes a [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/) provider that mounts secrets as CSI volumes. A `SecretBinding` lists which workload identities, written as SPIFFE IDs, may mount a Secret, including pods in other namespaces.
 
-**Benefits over standard K8s secret access:**
-- Access tied to cryptographic workload identity (SPIFFE SVID), not just namespace/SA name
-- Secrets mounted as tmpfs (memory-backed, never written to disk)
-- Cross-namespace access policies enforced at the SecretFactory layer
+**Security model:** the provider does not verify an SVID. It builds the ID `spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>` from the pod attributes that the CSI driver passes at mount time and compares it with the binding's allowlist. The trust therefore rests on the kubelet and the CSI driver. The ID format matches SPIRE's Kubernetes convention, but SPIRE is not required.
+
+Because the provider can read any Secret, anyone who can create a `SecretBinding` in a namespace can expose any Secret in it to any pod. Restrict that permission accordingly.
+
+**Benefits over syncing copies of a Secret:**
+- Cross-namespace sharing is explicit, per identity and per key
+- Consumers need no RBAC access to the source Secret and keep no copy of it
+- Files are mounted on tmpfs
 
 ### Prerequisites
 
@@ -361,18 +452,24 @@ helm install csi-secrets-store \
   --set syncSecret.enabled=false
 ```
 
-Your workload's ServiceAccount must have a registered SPIFFE ID. With Cilium/SPIRE this is done via `ClusterSPIFFEID`.
+To rotate mounted files, also enable the driver's rotation feature (`--set enableSecretRotation=true`).
 
 ### Step 1: Create the SecretClaim
 
-Generate the secret as usual, in `secretfactory-system`:
+Generate the secret as usual, in a namespace that holds shared secrets (`secretfactory-system` is denied by default). The walkthrough uses `shared-secrets` for the secret and `myapp` for the workload:
+
+```bash
+kubectl create namespace shared-secrets
+kubectl create namespace myapp
+kubectl create serviceaccount myapp -n myapp
+```
 
 ```yaml
 apiVersion: secretfactory.io/v1alpha1
 kind: SecretClaim
 metadata:
   name: myapp-db-password
-  namespace: secretfactory-system
+  namespace: shared-secrets
 spec:
   secretName: myapp-db-password
   keys:
@@ -392,7 +489,7 @@ apiVersion: secretfactory.io/v1alpha1
 kind: SecretBinding
 metadata:
   name: myapp-db-password-binding
-  namespace: secretfactory-system
+  namespace: shared-secrets
 spec:
   secretRef:
     name: myapp-db-password
@@ -416,7 +513,7 @@ metadata:
 spec:
   provider: secretfactory
   parameters:
-    secretBinding: secretfactory-system/myapp-db-password-binding
+    secretBinding: shared-secrets/myapp-db-password-binding
 ```
 
 ### Step 4: Mount in a Pod
@@ -447,7 +544,7 @@ spec:
 
 The secret is available at `/secrets/password`. The CSI driver mounts it as tmpfs — it is kept in RAM only and cleared on pod termination.
 
-### How SPIFFE Verification Works
+### How Mount Authorization Works
 
 ```mermaid
 sequenceDiagram
@@ -484,7 +581,33 @@ The trust domain is configured via `--trust-domain` on the provider DaemonSet. T
 
 ### Rotation and CSI Mounts
 
-When a secret is rotated, the CSI driver detects the updated Kubernetes Secret and automatically remounts the new value to all pods with that `SecretProviderClass`. Applications reading secrets from files (rather than environment variables) receive updated values without a restart.
+With secret rotation enabled in the CSI driver, the driver polls the provider and updates mounted files after a Secret changes. Applications that re-read those files pick up new values without a restart.
+
+### Live-from-OpenBao Mounts
+
+The provider can also read from OpenBao at mount time, so the value is never stored in a Kubernetes Secret. It logs in with the pod's own ServiceAccount token, which requires the CSI driver to request tokens with audience `vault` (`tokenRequests`).
+
+Map each pod namespace to an OpenBao role in the operator configuration. The path must also be allowed by `policy.bao` for that namespace. Unmapped namespaces are refused.
+
+```yaml
+provider:
+  baoRoles:
+    myapp: myapp-reader
+```
+
+```yaml
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: myapp-api-key
+  namespace: myapp
+spec:
+  provider: secretfactory
+  parameters:
+    baoPath: kv/data/myapp/config
+    baoKey: api-key
+    outputFile: api-key       # optional, defaults to baoKey
+```
 
 ## Status and Conditions
 
@@ -495,19 +618,22 @@ kubectl describe secretclaim my-secret
 kubectl get secretclaim my-secret -o jsonpath='{.status.conditions[0]}'
 ```
 
-**Success reasons**:
-- `SecretCreated`: Secret was generated and created
-- `SecretUpdated`: Existing secret was updated (Always mode or rotation)
-- `SecretExists`: Secret already exists in IfNotExists mode, no action taken
-- `SecretUpToDate`: Always mode — secret data unchanged, update skipped
-- `ImmutableSecretExists`: Secret is immutable, updates blocked
+**Ready=True reasons**:
+- `SecretCreated`, `SecretUpdated`, `SecretRotated`: The Secret was written
+- `SecretExists`: The Secret already exists in `IfNotExists` mode
+- `SecretExistsUnmanaged`: An unmanaged Secret exists and was left untouched
+- `SecretUpToDate`: `Always` mode, nothing to change
+- `Immutable`: The Secret is immutable
 
-**Error reasons** (Ready=False):
-- `DeniedByPolicy`: Namespace not in controller allowlist
-- `PolicyViolation`: Copy generator source namespace not in `allowCopyFrom`
-- `GenerationFailed`: Generator error (e.g. password constraints too restrictive)
-- `SourceSecretNotFound`: Copy generator source secret doesn't exist
-- `SourceKeyNotFound`: Copy generator source key missing in source secret
+**Ready=False reasons**:
+- `NamespaceNotAllowed`: The claim's namespace is denied by operator policy
+- `PolicyDenied`: A copy source, OpenBao path or registration provider is not allowed
+- `SecretNotOwned`: The target Secret belongs to something else
+- `TypeChangeUnsupported`, `RotationInvalid`, `InvalidSpec`, `TemplateError`: Fix the claim
+- `CopySourceUnavailable`, `BaoReadFailed`, `DcrFailed`, `SecretClassUnavailable`: A dependency is missing or failing; retried
+- `GenerationFailed`, `SecretFetchFailed`, `OwnerReferenceFailed`, `CreationFailed`, `UpdateFailed`: See the controller logs
+
+Status messages and events are deliberately brief. Details are written to the controller log.
 
 ## Observability
 
@@ -518,11 +644,13 @@ kubectl describe secretclaim my-secret
 kubectl get events -n default --sort-by='.lastTimestamp'
 ```
 
-Event types: `SecretCreated`, `SecretExists`, `GenerationFailed`, `DeniedByPolicy`, `ConfigDrift`, `ImmutableSecretExists`, `SecretRotated`.
+An event is recorded whenever the `Ready` reason changes, using the reasons listed above.
 
 ### Prometheus Metrics
 
-Metrics are exposed on port `8080` (`/metrics`):
+The controller serves metrics on port `8080` (`/metrics`) over HTTPS with a self-signed certificate. Scrapers must present a ServiceAccount token that is bound to the `secretfactory-metrics-reader` ClusterRole. Setting `metricsSecure: false` serves plain HTTP without authentication.
+
+The provider serves its metrics on loopback only (`127.0.0.1:8080`), so they cannot be scraped from outside the pod.
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -532,6 +660,8 @@ Metrics are exposed on port `8080` (`/metrics`):
 | `secretfactory_secrets_total{status="error"}` | Counter | Failed operations |
 | `secretfactory_generator_errors_total{type="..."}` | Counter | Errors per generator type |
 | `secretfactory_reconcile_duration_seconds` | Histogram | Reconciliation latency |
+| `secretfactory_rotation_total` | Counter | Rotations, by claim and namespace |
+| `secretfactory_rotation_failures_total` | Counter | Rotation failures, by claim, namespace and reason |
 
 **Useful queries**:
 
@@ -546,13 +676,20 @@ histogram_quantile(0.95, rate(secretfactory_reconcile_duration_seconds_bucket[5m
 rate(secretfactory_secrets_total[1m])
 ```
 
-Port-forward to check metrics directly:
+To check the metrics by hand, grant a ServiceAccount the reader role, then port-forward:
 
 ```bash
+kubectl create serviceaccount metrics-test -n secretfactory-system
+kubectl create clusterrolebinding secretfactory-metrics-test \
+  --clusterrole=secretfactory-metrics-reader \
+  --serviceaccount=secretfactory-system:metrics-test
+
 kubectl -n secretfactory-system port-forward \
   deployment/secretfactory-controller-manager 8080:8080
 
-curl http://localhost:8080/metrics | grep secretfactory_
+# in another terminal
+curl -k -H "Authorization: Bearer $(kubectl create token metrics-test -n secretfactory-system)" \
+  https://localhost:8080/metrics | grep secretfactory_
 ```
 
 ### ServiceMonitor (Prometheus Operator)
@@ -570,33 +707,30 @@ spec:
   endpoints:
     - port: metrics
       interval: 30s
+      scheme: https
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        insecureSkipVerify: true
 ```
+
+Bind your Prometheus ServiceAccount to the `secretfactory-metrics-reader` ClusterRole.
 
 ### Alert Rules
 
-A ready-to-apply `PrometheusRule` manifest is provided in `examples/prometheus-rules.yaml`. It includes five alerts:
+A ready-to-apply `PrometheusRule` manifest is provided in `examples/prometheus-rules.yaml`. It includes four alerts:
 
 | Alert | Condition | Severity |
 |-------|-----------|----------|
 | `SecretFactoryReconcileFailures` | Error rate >0.1/sec for 10m | warning |
-| `SecretFactorySecretMissing` | Any managed secret missing for 5m | critical |
 | `SecretFactoryHighLatency` | P95 reconcile duration >5s for 15m | warning |
-| `SecretFactoryControllerDown` | 0 available replicas for 2m | critical |
-| `SecretFactoryAccessDeniedSpike` | CSI denial rate >0.1/sec for 5m | warning |
-
-The `SecretFactoryAccessDeniedSpike` alert fires when multiple CSI mount requests are being rejected by SPIFFE access policy — useful for detecting misconfigured `SecretBinding` resources or unauthorized workloads attempting secret access. Access denial events are also logged to stdout with `"event": "security"` as a structured field, queryable in any log aggregation system (e.g. `{app="secretfactory-provider"} | json | event == "security"`).
-
-To scrape provider metrics, apply the included `PodMonitor`:
-
-```bash
-kubectl apply -f examples/podmonitor-example.yaml
-```
-
-Apply with:
+| `SecretFactoryControllerDown` | 0 available replicas for 2m (needs kube-state-metrics) | critical |
+| `SecretFactoryGeneratorErrors` | Any generator errors | warning |
 
 ```bash
 kubectl apply -f examples/prometheus-rules.yaml
 ```
+
+The provider logs each denied mount with `"event": "security"`, so alert on denials from your log system.
 
 ## Troubleshooting
 
@@ -610,23 +744,15 @@ kubectl describe secretclaim my-secret
 
 Common issues:
 
-1. **`no generator specified`** — Each key must have exactly one generator (`random`, `password`, `template`, or `copy`).
-2. **`multiple generators specified`** — A key has more than one generator. Remove extras.
-3. **`template cycle detected`** — Templates reference each other in a cycle. Check that no key's template transitively depends on itself.
-4. **`DeniedByPolicy`** — The claim's namespace is not in the controller's allowlist. Check `kubectl get cm secretfactory-config -n secretfactory-system -o yaml`.
+1. **Rejected by the API server**: each key needs exactly one of `generator` or `secretClass`, and a generator needs exactly one type.
+2. **`TemplateError`**: check for unknown key references, unsupported template syntax, or a dependency cycle.
+3. **`NamespaceNotAllowed`**: check `allowedNamespaces` and `deniedNamespaces` in the `secretfactory-config` ConfigMap.
 
 ### Copy generator fails
 
-**`PolicyViolation`** — Source namespace not in `allowCopyFrom`:
+**`PolicyDenied`**: grant the source namespace under `policy.copy.<claim namespace>` in the operator configuration and restart the controller. If the claim sets `allowCopyFrom`, it must list the namespace too.
 
-```yaml
-spec:
-  policy:
-    allowCopyFrom:
-      - shared-secrets
-```
-
-**`SourceSecretNotFound`** — Verify the source secret exists:
+**`CopySourceUnavailable`**: check that the source Secret and key exist and the value is not empty:
 
 ```bash
 kubectl get secret <name> -n <source-namespace>
@@ -634,28 +760,27 @@ kubectl get secret <name> -n <source-namespace>
 
 ### Password constraints too restrictive
 
-**`at least one character set must be included`** — At least one of `includeUppercase`, `includeLowercase`, `includeNumbers`, or `includeSymbols` must be true. Also verify `excludeCharacters` isn't eliminating all remaining characters.
+**`at least one character set must be included`**: At least one of `includeUppercase`, `includeLowercase`, `includeNumbers`, or `includeSymbols` must be true. Also verify `excludeCharacters` isn't eliminating all remaining characters.
 
 ### Secret already exists (created outside SecretFactory)
 
-- `IfNotExists` mode: Claim marks ready, existing secret is used as-is.
-- `Always` mode: Claim takes ownership and updates the secret.
-- If the secret is `immutable: true`: Updates are blocked; claim marks ready.
+- `IfNotExists` mode: the claim reports `SecretExistsUnmanaged` and the Secret is left as it is.
+- `Always` mode: the claim reports `SecretNotOwned`. Delete the existing Secret to let SecretFactory create it.
 
 ### CSI mount denied
 
-**`SPIFFE ID not authorized`** — The pod's identity is not in `SecretBinding.spec.accessPolicy.allowedSPIFFEIDs`. Check the constructed SPIFFE ID matches what you specified:
+**`PermissionDenied`**: the pod's identity is not in `SecretBinding.spec.accessPolicy.allowedSPIFFEIDs`. Check the constructed SPIFFE ID matches what you specified:
 
 ```bash
 # Expected format: spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>
 kubectl get pod <pod> -o jsonpath='{.spec.serviceAccountName}'
-kubectl get secretbinding <name> -n secretfactory-system -o yaml
+kubectl get secretbinding <name> -n <binding-namespace> -o yaml
 ```
 
 ### SecretBinding not found
 
 ```bash
-kubectl get secretbinding -n secretfactory-system
+kubectl get secretbinding -A
 kubectl -n secretfactory-system logs -l app.kubernetes.io/name=secretfactory-provider
 ```
 
@@ -674,8 +799,7 @@ The `examples/` directory contains ready-to-run manifests:
 | `secretbinding-claim-example.yaml` | SecretClaim for use with SecretBinding |
 | `secretbinding-clusterspiffeid-example.yaml` | ClusterSPIFFEID for workload identity |
 | `secretbinding-secretproviderclass-example.yaml` | SecretProviderClass for CSI mounting |
-| `podmonitor-example.yaml` | PodMonitor for scraping provider DaemonSet metrics |
-| `prometheus-rules.yaml` | PrometheusRule alert rules (including access-denied spike) |
+| `prometheus-rules.yaml` | PrometheusRule alert rules |
 
 Try the basic examples:
 
@@ -698,8 +822,9 @@ flowchart TB
     subgraph sf["secretfactory-system"]
         ctrl["Controller\n(Deployment)"]
         prov["Provider\n(DaemonSet)"]
-        secret[("Kubernetes Secret")]
     end
+
+    secret[("Kubernetes Secret")]
 
     csi["Secrets Store CSI Driver"]
     pod["Application Pod"]
@@ -722,7 +847,7 @@ SecretFactory is a Kubernetes operator built with controller-runtime and kubebui
 1. Validates the claim configuration
 2. Generates secret data using pluggable generators
 3. Creates or updates standard Kubernetes `Secret` objects
-4. Enforces policies (namespace restrictions, copy allowlists)
+4. Enforces operator policy (namespaces, copy sources, OpenBao paths, registration providers)
 5. Reports status via conditions and events
 6. Emits metrics for observability
 
@@ -738,10 +863,11 @@ Generated secrets carry the label `secretfactory.io/managed=true` and are owned 
 ### Deployment
 
 Both components run in `secretfactory-system` with:
-- Non-root user, read-only root filesystem, all capabilities dropped
-- RBAC limited to read/write secrets and emit events
+- Non-root user, read-only root filesystem, all capabilities dropped. The provider has one root init container, limited to `CHOWN` and `FOWNER`, that prepares its socket directory
+- Digest-pinned build and base images
+- Controller RBAC: read and write Secrets, read SecretFactory resources, emit events, and review tokens for metrics authentication. Provider RBAC: read Secrets and SecretBindings
 - Liveness and readiness probes on port 8081
-- Prometheus metrics on port 8080
+- Controller metrics on port 8080 (HTTPS, authenticated)
 - Default resource limits: controller 500m CPU / 512Mi, provider 200m / 128Mi
 
 ## License

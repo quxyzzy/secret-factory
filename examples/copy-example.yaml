@@ -4,7 +4,8 @@
 #
 # Prerequisites:
 #   - A source secret "source-database-secret" must exist in the same namespace
-#   - The copy generator can only access namespaces listed in policy.allowCopyFrom
+#   - Same-namespace copies are always allowed; other namespaces must be granted
+#     in the operator config (policy.copy). allowCopyFrom can only narrow that.
 #
 # The generated secret will contain:
 #   - key: db-password
@@ -23,7 +24,7 @@ spec:
   secretName: application-database-secret
   secretType: Opaque
   policy:
-    # Allow copying from secrets within the current namespace
+    # Optional: narrows the operator policy for this claim
     allowCopyFrom:
       - default
     # Only create this secret if it doesn't already exist

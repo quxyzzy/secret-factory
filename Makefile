@@ -69,4 +69,4 @@ controller-gen: ## Download controller-gen if not present
 
 .PHONY: envtest
 envtest: ## Download setup-envtest if not present
-	@test -s $(ENVTEST) || go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+	@test -s $(ENVTEST) || go install sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.23

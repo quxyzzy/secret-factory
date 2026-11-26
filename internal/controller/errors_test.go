@@ -2,160 +2,104 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"testing"
-	"time"
 
-	ctrl "sigs.k8s.io/controller-runtime"
+	"github.com/stretchr/testify/require"
+
+	"github.com/quxyzzy/secret-factory/internal/generator"
 )
 
-func TestClassifyErrorNilError(t *testing.T) {
-	result := ClassifyError(nil)
-	expected := ctrl.Result{}
-	if result != expected {
-		t.Errorf("Expected empty result for nil error, got %+v", result)
-	}
+func TestClassifyGenerationErrorNil(t *testing.T) {
+	terminal, reason, message := classifyGenerationError(nil)
+	require.False(t, terminal)
+	require.Empty(t, reason)
+	require.Empty(t, message)
 }
 
-func TestClassifyErrorValidationErrors(t *testing.T) {
+func TestClassifyGenerationError(t *testing.T) {
 	tests := []struct {
-		name        string
-		err         error
-		description string
+		name         string
+		err          error
+		wantTerminal bool
+		wantReason   string
 	}{
 		{
-			name:        "cycle detected",
-			err:         errors.New("template cycle detected: key1 -> key2 -> key1"),
-			description: "should not requeue for cycle detection",
+			name:         "policy denied",
+			err:          fmt.Errorf("key %q: %w: bao path %q not allowed for namespace %q", "cert", generator.ErrPolicyDenied, "kv/data/other/x", "tenant-a"),
+			wantTerminal: true,
+			wantReason:   "PolicyDenied",
 		},
 		{
-			name:        "no generator specified",
-			err:         errors.New("no generator specified"),
-			description: "should not requeue for missing generator",
+			name:         "copy source unavailable",
+			err:          fmt.Errorf("key %q: %w: secret %q not found in namespace %q", "cert", generator.ErrSourceUnavailable, "src", "other-ns"),
+			wantTerminal: false,
+			wantReason:   "CopySourceUnavailable",
 		},
 		{
-			name:        "multiple generators specified",
-			err:         errors.New("multiple generators specified (only one allowed)"),
-			description: "should not requeue for multiple generators",
+			name:         "cycle detected",
+			err:          errors.New("cycle detected: a -> b -> a"),
+			wantTerminal: true,
+			wantReason:   "TemplateError",
 		},
 		{
-			name:        "at least one character set must be included",
-			err:         errors.New("at least one character set must be included"),
-			description: "should not requeue for invalid password config",
+			name:         "template error",
+			err:          fmt.Errorf("key %q: %w", "cert", fmt.Errorf("template references unknown key %q", "missing")),
+			wantTerminal: true,
+			wantReason:   "TemplateError",
+		},
+		{
+			name:         "bao read failed",
+			err:          fmt.Errorf("key %q: %w", "cert", fmt.Errorf("bao: read kv/data/x: connection refused")),
+			wantTerminal: false,
+			wantReason:   "BaoReadFailed",
+		},
+		{
+			name:         "dcr failed",
+			err:          fmt.Errorf("key %q: %w", "client", fmt.Errorf("dcr: request failed: timeout")),
+			wantTerminal: false,
+			wantReason:   "DcrFailed",
+		},
+		{
+			name:         "secretclass unavailable",
+			err:          fmt.Errorf("key %q: %w", "cert", fmt.Errorf("get SecretClass tenant-a/foo: not found")),
+			wantTerminal: false,
+			wantReason:   "SecretClassUnavailable",
+		},
+		{
+			name:         "invalid spec duplicate key",
+			err:          errors.New(`duplicate key name: "cert"`),
+			wantTerminal: true,
+			wantReason:   "InvalidSpec",
+		},
+		{
+			name:         "unclassified falls back to generic",
+			err:          errors.New("something unexpected"),
+			wantTerminal: false,
+			wantReason:   "GenerationFailed",
+		},
+		{
+			// A key literally named "template_cfg" hitting a transient Bao
+			// error must not become terminal just because "template" appears
+			// in the wrapped message.
+			name:         "bao error on a key named template_cfg stays transient",
+			err:          fmt.Errorf("key %q: %w", "template_cfg", fmt.Errorf("bao: read kv/data/x: connection refused")),
+			wantTerminal: false,
+			wantReason:   "BaoReadFailed",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ClassifyError(tt.err)
-			expected := ctrl.Result{}
-			if result != expected {
-				t.Errorf("%s: expected empty result, got %+v", tt.description, result)
-			}
-			// Verify RequeueAfter is zero
-			if result.RequeueAfter != 0 {
-				t.Errorf("%s: expected no requeue, got RequeueAfter=%v", tt.description, result.RequeueAfter)
-			}
-		})
-	}
-}
-
-func TestClassifyErrorTransientErrors(t *testing.T) {
-	tests := []struct {
-		name        string
-		err         error
-		description string
-	}{
-		{
-			name:        "api server unavailable",
-			err:         errors.New("connection refused"),
-			description: "should requeue for API connection issues",
-		},
-		{
-			name:        "forbidden error",
-			err:         errors.New("forbidden: User does not have permission"),
-			description: "should requeue for transient permission issues",
-		},
-		{
-			name:        "generic error",
-			err:         errors.New("something went wrong"),
-			description: "should requeue for unknown transient errors",
-		},
-		{
-			name:        "wrapped error",
-			err:         errors.New("failed to create secret: context deadline exceeded"),
-			description: "should requeue for wrapped transient errors",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ClassifyError(tt.err)
-			expected := ctrl.Result{RequeueAfter: 30 * time.Second}
-			if result != expected {
-				t.Errorf("%s: expected %+v, got %+v", tt.description, expected, result)
-			}
-			// Verify RequeueAfter is set correctly
-			if result.RequeueAfter != 30*time.Second {
-				t.Errorf("%s: expected RequeueAfter=30s, got %v", tt.description, result.RequeueAfter)
-			}
-		})
-	}
-}
-
-func TestIsValidationError(t *testing.T) {
-	tests := []struct {
-		name     string
-		err      error
-		expected bool
-	}{
-		{
-			name:     "nil error",
-			err:      nil,
-			expected: false,
-		},
-		{
-			name:     "cycle detected",
-			err:      errors.New("template cycle detected"),
-			expected: true,
-		},
-		{
-			name:     "no generator specified",
-			err:      errors.New("no generator specified"),
-			expected: true,
-		},
-		{
-			name:     "multiple generators",
-			err:      errors.New("multiple generators specified"),
-			expected: true,
-		},
-		{
-			name:     "character set error",
-			err:      errors.New("at least one character set must be included"),
-			expected: true,
-		},
-		{
-			name:     "wrapped validation error",
-			err:      errors.New("failed to generate: no generator specified"),
-			expected: true,
-		},
-		{
-			name:     "transient error",
-			err:      errors.New("connection timeout"),
-			expected: false,
-		},
-		{
-			name:     "api error",
-			err:      errors.New("forbidden: insufficient permissions"),
-			expected: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isValidationError(tt.err)
-			if result != tt.expected {
-				t.Errorf("Expected %v, got %v for error: %v", tt.expected, result, tt.err)
-			}
+			terminal, reason, message := classifyGenerationError(tt.err)
+			require.Equal(t, tt.wantTerminal, terminal)
+			require.Equal(t, tt.wantReason, reason)
+			require.NotEmpty(t, message)
+			// D6: the coarse message must never leak the detailed error text
+			// (namespaces, paths, secret names).
+			require.NotContains(t, message, "kv/data")
+			require.NotContains(t, message, "other-ns")
+			require.NotContains(t, message, "tenant-a")
 		})
 	}
 }

@@ -7,6 +7,5 @@ hack
 scripts
 manifests
 kustomization.yaml
-LICENSE
 README.md
 Makefile

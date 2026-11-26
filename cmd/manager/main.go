@@ -6,17 +6,21 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	crtmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	metricsfilters "sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	secretfactoryv1alpha1 "github.com/quxyzzy/secret-factory/api/v1alpha1"
@@ -38,16 +42,47 @@ func main() {
 	var socketPath string
 	var trustDomain string
 	var providerFileMode string
+	var socketInitDir string
+	var socketInitUID int
+	var socketInitGID int
+	var socketInitMode string
 
 	flag.StringVar(&configPath, "config", "", "Path to controller config file")
-	flag.StringVar(&mode, "mode", "controller", "Run mode: controller or provider")
+	flag.StringVar(&mode, "mode", "controller", "Run mode: controller, provider, or socket-init")
 	flag.StringVar(&socketPath, "socket", "/provider/secretfactory.sock", "Provider Unix socket path")
 	flag.StringVar(&trustDomain, "trust-domain", "cluster.local", "SPIFFE trust domain")
 	flag.StringVar(&providerFileMode, "provider-file-mode", "0400", "File mode for provider-mounted secret files (octal, e.g. 0400 or 0440)")
+	flag.StringVar(&socketInitDir, "socket-init-dir", "/provider", "Directory to chown/chmod in socket-init mode (must exist)")
+	flag.IntVar(&socketInitUID, "socket-init-uid", 65532, "UID to chown the socket-init dir to")
+	flag.IntVar(&socketInitGID, "socket-init-gid", 65532, "GID to chown the socket-init dir to")
+	flag.StringVar(&socketInitMode, "socket-init-mode", "0750", "Permissions to chmod the socket-init dir to (octal)")
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
 	logger := ctrl.Log.WithName("setup")
+
+	// socket-init mode: a one-shot root init container step that prepares a
+	// shared hostPath directory (owned root:root by kubelet's
+	// DirectoryOrCreate) so the provider's main container can create its
+	// Unix socket there as a non-root UID. It touches only the dir passed
+	// via --socket-init-dir, never a whole hostPath tree above it.
+	if mode == "socket-init" {
+		dirMode, err := parseFileMode(socketInitMode)
+		if err != nil {
+			logger.Error(err, "invalid socket-init mode", "value", socketInitMode)
+			os.Exit(1)
+		}
+		if err := os.Chown(socketInitDir, socketInitUID, socketInitGID); err != nil {
+			logger.Error(err, "chown socket-init dir failed", "dir", socketInitDir)
+			os.Exit(1)
+		}
+		if err := os.Chmod(socketInitDir, os.FileMode(dirMode)); err != nil {
+			logger.Error(err, "chmod socket-init dir failed", "dir", socketInitDir)
+			os.Exit(1)
+		}
+		logger.Info("socket-init dir prepared", "dir", socketInitDir, "uid", socketInitUID, "gid", socketInitGID, "mode", socketInitMode)
+		return
+	}
 
 	// Provider mode: gRPC server for Secrets Store CSI Driver
 	if mode == "provider" {
@@ -67,17 +102,28 @@ func main() {
 			os.Exit(1)
 		}
 
+		providerCfg, err := config.Load(configPath)
+		if err != nil {
+			logger.Error(err, "unable to load config for provider")
+			os.Exit(1)
+		}
 		p := &provider.SecretFactoryProvider{
 			Client:      k8sClient,
 			TrustDomain: trustDomain,
 			FileMode:    fileMode,
+			Config:      providerCfg,
 		}
 
-		// Serve Prometheus metrics alongside the gRPC socket
+		// Serve Prometheus metrics alongside the gRPC socket. The provider isn't a
+		// controller-runtime manager, so it can't reuse metricsserver's
+		// authn/authz filter; instead of standing up a second TokenReview/SAR
+		// path here, bind to loopback only so the endpoint is reachable solely
+		// via `kubectl exec`/port-forward into the pod, never off-pod or
+		// cross-namespace.
 		go func() {
 			mux := http.NewServeMux()
 			mux.Handle("/metrics", promhttp.HandlerFor(crtmetrics.Registry, promhttp.HandlerOpts{}))
-			if err := http.ListenAndServe(":8080", mux); err != nil {
+			if err := http.ListenAndServe("127.0.0.1:8080", mux); err != nil {
 				logger.Error(err, "provider metrics server failed")
 			}
 		}()
@@ -97,12 +143,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+
+	metricsOpts := metricsserver.Options{BindAddress: cfg.MetricsBindAddress}
+	if cfg.IsMetricsSecure() {
+		metricsOpts.SecureServing = true
+		metricsOpts.FilterProvider = metricsfilters.WithAuthenticationAndAuthorization
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		HealthProbeBindAddress: cfg.HealthProbeBindAddress,
-		Metrics:                metricsserver.Options{BindAddress: cfg.MetricsBindAddress},
+		Metrics:                metricsOpts,
 		LeaderElection:         cfg.LeaderElection,
 		LeaderElectionID:       "secretfactory.io",
+		Cache: cache.Options{
+			// D3: only label-selected Secrets get a full informer cache; copy-source
+			// reads and unlabeled-secret existence checks go through APIReader instead.
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: {
+					Label: labels.SelectorFromSet(labels.Set{"secretfactory.io/managed": "true"}),
+				},
+			},
+		},
 	})
 	if err != nil {
 		logger.Error(err, "unable to create manager")
@@ -110,20 +173,19 @@ func main() {
 	}
 
 	reconciler := &controller.SecretClaimReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		AllowedNamespaces: cfg.AllowedNamespaces,
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Config:    cfg,
+		APIReader: mgr.GetAPIReader(),
+		HTTPClient: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		logger.Error(err, "unable to setup controller")
-		os.Exit(1)
-	}
-
-	if err = (&controller.SecretClassReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		logger.Error(err, "unable to create controller", "controller", "SecretClass")
 		os.Exit(1)
 	}
 

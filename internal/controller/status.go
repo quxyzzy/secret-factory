@@ -1,9 +1,6 @@
 package controller
 
 import (
-	"context"
-	"time"
-
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -15,43 +12,25 @@ const (
 	ReadyCondition = "Ready"
 )
 
-// UpdateStatus updates the SecretClaim status with a new condition and ObservedGeneration,
-// then calls the client to update the status.
-func UpdateStatus(ctx context.Context, r *SecretClaimReconciler, claim *secretfactoryv1alpha1.SecretClaim, condition metav1.Condition) error {
-	// Set the condition timestamp if not already set
-	if condition.ObservedGeneration == 0 {
-		condition.ObservedGeneration = claim.Generation
-	}
-	if condition.LastTransitionTime.IsZero() {
-		condition.LastTransitionTime = metav1.NewTime(time.Now())
-	}
-
-	// Update or add the condition
-	meta.SetStatusCondition(&claim.Status.Conditions, condition)
-
-	// Update observed generation
+// setReadyCondition sets the Ready condition and ObservedGeneration on claim in
+// place. The caller (Reconcile's deferred status writer) is responsible for
+// persisting the change via a single Status().Patch call.
+func setReadyCondition(claim *secretfactoryv1alpha1.SecretClaim, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&claim.Status.Conditions, metav1.Condition{
+		Type:               ReadyCondition,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: claim.Generation,
+	})
 	claim.Status.ObservedGeneration = claim.Generation
-
-	// Update the SecretClaim status in the cluster
-	return r.Status().Update(ctx, claim)
 }
 
-// SetReadyCondition sets the Ready condition on the SecretClaim.
-func SetReadyCondition(claim *secretfactoryv1alpha1.SecretClaim, status metav1.ConditionStatus, reason, message string) metav1.Condition {
-	return metav1.Condition{
-		Type:    ReadyCondition,
-		Status:  status,
-		Reason:  reason,
-		Message: message,
+// readyReason returns the current Ready condition's Reason, or "" if unset.
+func readyReason(claim *secretfactoryv1alpha1.SecretClaim) string {
+	cond := meta.FindStatusCondition(claim.Status.Conditions, ReadyCondition)
+	if cond == nil {
+		return ""
 	}
-}
-
-// SetErrorCondition sets an error condition on the SecretClaim (Ready=False).
-func SetErrorCondition(claim *secretfactoryv1alpha1.SecretClaim, reason, message string) metav1.Condition {
-	return metav1.Condition{
-		Type:    ReadyCondition,
-		Status:  metav1.ConditionFalse,
-		Reason:  reason,
-		Message: message,
-	}
+	return cond.Reason
 }

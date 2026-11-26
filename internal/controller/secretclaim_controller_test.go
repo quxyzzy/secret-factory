@@ -2,221 +2,371 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	secretfactoryv1alpha1 "github.com/quxyzzy/secret-factory/api/v1alpha1"
+	"github.com/quxyzzy/secret-factory/internal/config"
 )
 
-// mockClient wraps a fake client to track Get calls
-type mockClient struct {
-	client.Client
-	getCallCount int
+func newCtrlTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	return scheme
 }
 
-func (m *mockClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	m.getCallCount++
-	return m.Client.Get(ctx, key, obj, opts...)
+func newTestReconciler(t *testing.T, objs ...client.Object) (*SecretClaimReconciler, client.Client) {
+	t.Helper()
+	scheme := newCtrlTestScheme(t)
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&secretfactoryv1alpha1.SecretClaim{}).
+		WithObjects(objs...).
+		Build()
+	r := &SecretClaimReconciler{
+		Client:   cl,
+		Scheme:   scheme,
+		Recorder: &record.FakeRecorder{Events: make(chan string, 100)},
+		Config:   &config.Config{},
+	}
+	return r, cl
 }
 
-// mockEventRecorder tracks events emitted during reconciliation
-type mockEventRecorder struct {
-	events []string
+func readyCondition(claim *secretfactoryv1alpha1.SecretClaim) *metav1.Condition {
+	return meta.FindStatusCondition(claim.Status.Conditions, ReadyCondition)
 }
 
-func (m *mockEventRecorder) Event(object runtime.Object, eventtype, reason, message string) {
-	m.events = append(m.events, eventtype)
+func basicRandomClaim(name, ns, secretName, createMode string) *secretfactoryv1alpha1.SecretClaim {
+	return &secretfactoryv1alpha1.SecretClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: secretfactoryv1alpha1.SecretClaimSpec{
+			SecretName: secretName,
+			SecretType: corev1.SecretTypeOpaque,
+			Immutable:  ptr.To(false),
+			Policy:     secretfactoryv1alpha1.PolicySpec{CreateMode: createMode},
+			Keys: []secretfactoryv1alpha1.KeySpec{
+				{
+					Name: "key1",
+					Generator: &secretfactoryv1alpha1.GeneratorConfig{
+						Random: &secretfactoryv1alpha1.RandomGenerator{Length: 32, Encoding: "base64"},
+					},
+				},
+			},
+		},
+	}
 }
 
-func (m *mockEventRecorder) Eventf(object runtime.Object, eventtype, reason, messageFmt string, args ...interface{}) {
-	m.events = append(m.events, eventtype)
-}
+// --- Invariant 2: pre-existing Secret with no ownerRef and no secretfactory
+// labels (matrix/bridge-secrets) must stay Ready=True/SecretExistsUnmanaged and
+// untouched, for both IfNotExists (steady state) ---
 
-func (m *mockEventRecorder) AnnotatedEventf(object runtime.Object, annotations map[string]string, eventtype, reason, messageFmt string, args ...interface{}) {
-	m.events = append(m.events, eventtype)
-}
-
-func TestReconcileExistingSecretPreserved(t *testing.T) {
+func TestReconcile_UnmanagedPreexistingSecret_IfNotExists_Untouched(t *testing.T) {
 	ctx := context.Background()
 
-	// Register SecretFactory API types
-	if err := secretfactoryv1alpha1.AddToScheme(scheme.Scheme); err != nil {
-		t.Fatalf("Failed to add SecretFactory types to scheme: %v", err)
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "bridge-secrets", Namespace: "matrix"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key1": []byte("original-value")},
 	}
+	claim := basicRandomClaim("bridge-claim", "matrix", "bridge-secrets", "IfNotExists")
 
-	// Create a pre-existing secret with initial data
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	originalRV := existingSecret.ResourceVersion
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "bridge-secrets", Namespace: "matrix"}, fetched))
+	require.Equal(t, originalRV, fetched.ResourceVersion, "secret must not be written to")
+	require.Equal(t, "original-value", string(fetched.Data["key1"]))
+	require.Empty(t, fetched.OwnerReferences)
+	require.NotContains(t, fetched.Labels, "secretfactory.io/managed")
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	cond := readyCondition(updatedClaim)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionTrue, cond.Status)
+	require.Equal(t, "SecretExistsUnmanaged", cond.Reason)
+
+	// Second reconcile: still untouched, resourceVersion unchanged.
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	refetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "bridge-secrets", Namespace: "matrix"}, refetched))
+	require.Equal(t, originalRV, refetched.ResourceVersion)
+}
+
+func TestReconcile_UnmanagedPreexistingSecret_Always_Rejected(t *testing.T) {
+	ctx := context.Background()
+
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-secret", Namespace: "test-ns-always"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key1": []byte("original-value")},
+	}
+	claim := basicRandomClaim("test-claim", "test-ns-always", "my-secret", "Always")
+
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+	originalRV := existingSecret.ResourceVersion
+
+	result, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.True(t, isTerminal(err))
+	require.Equal(t, ctrl.Result{}, result)
+
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns-always"}, fetched))
+	require.Equal(t, originalRV, fetched.ResourceVersion)
+	require.Equal(t, "original-value", string(fetched.Data["key1"]))
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	cond := readyCondition(updatedClaim)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionFalse, cond.Status)
+	require.Equal(t, "SecretNotOwned", cond.Reason)
+}
+
+func isTerminal(err error) bool {
+	return errors.Is(err, reconcile.TerminalError(nil))
+}
+
+// --- Ownership: Secret owned by a different controller ---
+
+func TestReconcile_SecretOwnedByOther_Rejected(t *testing.T) {
+	ctx := context.Background()
+
+	otherOwner := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "other-owner", Namespace: "test-ns", UID: "other-uid"},
+	}
 	existingSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-secret",
 			Namespace: "test-ns",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "ConfigMap", Name: otherOwner.Name, UID: otherOwner.UID,
+				Controller: ptr.To(true),
+			}},
 		},
-		Type: corev1.SecretTypeOpaque,
-		Data: map[string][]byte{
-			"key1": []byte("original-value"),
-		},
+		Data: map[string][]byte{"key1": []byte("original-value")},
 	}
+	claim := basicRandomClaim("test-claim", "test-ns", "my-secret", "IfNotExists")
 
-	// Create a SecretClaim with IfNotExists mode
-	claim := &secretfactoryv1alpha1.SecretClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-claim",
-			Namespace: "test-ns",
-		},
-		Spec: secretfactoryv1alpha1.SecretClaimSpec{
-			SecretName: "my-secret",
-			SecretType: corev1.SecretTypeOpaque,
-			Immutable:  ptr.To(false),
-			Policy: secretfactoryv1alpha1.PolicySpec{
-				CreateMode: "IfNotExists",
-			},
-			Keys: []secretfactoryv1alpha1.KeySpec{
-				{
-					Name: "key1",
-					Generator: &secretfactoryv1alpha1.GeneratorConfig{
-						Random: &secretfactoryv1alpha1.RandomGenerator{
-							Length:   32,
-							Encoding: "base64",
-						},
-					},
-				},
-			},
-		},
-	}
+	r, _ := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
 
-	// Create fake client with pre-existing secret
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(existingSecret, claim).
-		Build()
-
-	// Wrap with mock to track Get calls
-	mockCl := &mockClient{Client: cl}
-
-	// Create reconciler with mock event recorder
-	mockRecorder := &mockEventRecorder{}
-	reconciler := &SecretClaimReconciler{
-		Client:   mockCl,
-		Scheme:   scheme.Scheme,
-		Recorder: mockRecorder,
-	}
-
-	req := ctrl.Request{
-		NamespacedName: types.NamespacedName{
-			Name:      claim.Name,
-			Namespace: claim.Namespace,
-		},
-	}
-
-	// Capture the original resourceVersion
-	originalResourceVersion := existingSecret.ResourceVersion
-
-	// First reconciliation
-	result, err := reconciler.Reconcile(ctx, req)
-	if err != nil {
-		t.Errorf("First reconciliation failed: %v", err)
-	}
-	if result != (ctrl.Result{}) {
-		t.Errorf("Expected empty result, got %v", result)
-	}
-
-	// Fetch the secret and verify it wasn't modified
-	fetchedSecret := &corev1.Secret{}
-	secretKey := types.NamespacedName{
-		Name:      "my-secret",
-		Namespace: "test-ns",
-	}
-	if err := mockCl.Client.Get(ctx, secretKey, fetchedSecret); err != nil {
-		t.Fatalf("Failed to fetch secret after first reconciliation: %v", err)
-	}
-
-	if fetchedSecret.ResourceVersion != originalResourceVersion {
-		t.Errorf("Secret was modified: resourceVersion changed from %s to %s",
-			originalResourceVersion, fetchedSecret.ResourceVersion)
-	}
-
-	if string(fetchedSecret.Data["key1"]) != "original-value" {
-		t.Errorf("Secret data was modified: expected 'original-value', got '%s'",
-			string(fetchedSecret.Data["key1"]))
-	}
-
-	// Reset get call count for second reconciliation
-	mockCl.getCallCount = 0
-
-	// Second reconciliation - should also not modify the secret
-	result, err = reconciler.Reconcile(ctx, req)
-	if err != nil {
-		t.Errorf("Second reconciliation failed: %v", err)
-	}
-	if result != (ctrl.Result{}) {
-		t.Errorf("Expected empty result, got %v", result)
-	}
-
-	// Fetch again and verify nothing changed
-	refetchedSecret := &corev1.Secret{}
-	if err := mockCl.Client.Get(ctx, secretKey, refetchedSecret); err != nil {
-		t.Fatalf("Failed to fetch secret after second reconciliation: %v", err)
-	}
-
-	if refetchedSecret.ResourceVersion != originalResourceVersion {
-		t.Errorf("Secret was modified on second reconciliation: resourceVersion changed from %s to %s",
-			originalResourceVersion, refetchedSecret.ResourceVersion)
-	}
-
-	if string(refetchedSecret.Data["key1"]) != "original-value" {
-		t.Errorf("Secret data was modified on second reconciliation: expected 'original-value', got '%s'",
-			string(refetchedSecret.Data["key1"]))
-	}
+	result, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.True(t, isTerminal(err))
+	require.Equal(t, ctrl.Result{}, result)
 }
 
-func TestReconcileExistingSecretWithAlwaysMode(t *testing.T) {
+// --- Adoption: unowned Secret with matching managed labels gets a controller ref ---
+
+func TestReconcile_AdoptsLabeledUnownedSecret(t *testing.T) {
 	ctx := context.Background()
 
-	// Register SecretFactory API types
-	if err := secretfactoryv1alpha1.AddToScheme(scheme.Scheme); err != nil {
-		t.Fatalf("Failed to add SecretFactory types to scheme: %v", err)
-	}
-
-	// Create a pre-existing secret
 	existingSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-secret",
-			Namespace: "test-ns-always",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				"secretfactory.io/managed":         "true",
+				"secretfactory.io/claim-name":      "test-claim",
+				"secretfactory.io/claim-namespace": "test-ns",
+			},
+			Annotations: map[string]string{"secretfactory.io/controller-version": "v1alpha1"},
 		},
 		Type: corev1.SecretTypeOpaque,
-		Data: map[string][]byte{
-			"key1": []byte("original-value"),
-		},
+		Data: map[string][]byte{"key1": []byte("original-value")},
 	}
+	claim := basicRandomClaim("test-claim", "test-ns", "my-secret", "IfNotExists")
 
-	// Create a SecretClaim with Always mode (should NOT skip generation)
-	claim := &secretfactoryv1alpha1.SecretClaim{
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns"}, fetched))
+	require.True(t, controllerutil.HasControllerReference(fetched))
+	// IfNotExists + no rotation due: adopted but data left untouched.
+	require.Equal(t, "original-value", string(fetched.Data["key1"]))
+}
+
+// --- Invariant 1: existing owned secret's data must be preserved across reconciles ---
+
+func TestReconcile_ExistingOwnedSecretPreserved_IfNotExists(t *testing.T) {
+	ctx := context.Background()
+
+	claim := basicRandomClaim("test-claim", "test-ns", "my-secret", "IfNotExists")
+	existingSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-claim",
-			Namespace: "test-ns-always",
+			Name:      "my-secret",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				"secretfactory.io/managed":         "true",
+				"secretfactory.io/claim-name":      "test-claim",
+				"secretfactory.io/claim-namespace": "test-ns",
+			},
+			Annotations: map[string]string{"secretfactory.io/controller-version": "v1alpha1"},
 		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"key1": []byte("original-value")},
+	}
+	require.NoError(t, controllerutil.SetControllerReference(claim, existingSecret, newCtrlTestScheme(t)))
+
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+	originalRV := existingSecret.ResourceVersion
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns"}, fetched))
+	require.Equal(t, originalRV, fetched.ResourceVersion)
+	require.Equal(t, "original-value", string(fetched.Data["key1"]))
+
+	// Second reconcile: still untouched.
+	result, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+	refetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns"}, refetched))
+	require.Equal(t, originalRV, refetched.ResourceVersion)
+}
+
+// Always mode with a random key: since random is Reusable(), regenerated data
+// equals existing data, so the second reconcile must not write (resourceVersion
+// unchanged) - this covers the platform/bao-client-ca "identical bytes -> no write"
+// invariant for the deterministic case exercisable without a live Bao/copy source.
+func TestReconcile_AlwaysMode_NoWriteWhenDataUnchanged(t *testing.T) {
+	ctx := context.Background()
+
+	claim := basicRandomClaim("test-claim", "test-ns-always", "my-secret", "Always")
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-secret", Namespace: "test-ns-always"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key1": []byte("original-value")},
+	}
+	require.NoError(t, controllerutil.SetControllerReference(claim, existingSecret, newCtrlTestScheme(t)))
+	existingSecret.Labels = map[string]string{
+		"secretfactory.io/managed":         "true",
+		"secretfactory.io/claim-name":      "test-claim",
+		"secretfactory.io/claim-namespace": "test-ns-always",
+	}
+	existingSecret.Annotations = map[string]string{"secretfactory.io/controller-version": "v1alpha1"}
+
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+	originalRV := existingSecret.ResourceVersion
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns-always"}, fetched))
+	require.Equal(t, originalRV, fetched.ResourceVersion, "random generator reuses existing value; no write should occur")
+}
+
+func TestReconcile_SecretNotFound_Creates(t *testing.T) {
+	ctx := context.Background()
+
+	claim := basicRandomClaim("test-claim", "test-ns-notfound", "nonexistent-secret", "IfNotExists")
+	r, cl := newTestReconciler(t, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+
+	created := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "nonexistent-secret", Namespace: "test-ns-notfound"}, created))
+	require.Equal(t, "true", created.Labels["secretfactory.io/managed"])
+	require.Equal(t, "test-claim", created.Labels["secretfactory.io/claim-name"])
+	require.Equal(t, "test-ns-notfound", created.Labels["secretfactory.io/claim-namespace"])
+	require.Equal(t, "v1alpha1", created.Annotations["secretfactory.io/controller-version"])
+	require.True(t, controllerutil.HasControllerReference(created))
+}
+
+// --- Namespace policy ---
+
+func TestReconcile_NamespaceNotAllowed(t *testing.T) {
+	ctx := context.Background()
+
+	claim := basicRandomClaim("test-claim", "kube-system", "my-secret", "IfNotExists")
+	r, cl := newTestReconciler(t, claim)
+	r.Config = &config.Config{DeniedNamespaces: []string{"kube-system"}}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.True(t, isTerminal(err))
+	require.Equal(t, ctrl.Result{}, result)
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	cond := readyCondition(updatedClaim)
+	require.NotNil(t, cond)
+	require.Equal(t, "NamespaceNotAllowed", cond.Reason)
+
+	err = cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "kube-system"}, &corev1.Secret{})
+	require.True(t, apierrors.IsNotFound(err), "secret must not be created for a denied namespace")
+}
+
+// --- TypeChangeUnsupported ---
+
+// --- Policy denial: status message must never contain the denied source
+// namespace/path (D6) ---
+
+func TestReconcile_CopyPolicyDenied_MessageHasNoSourceDetails(t *testing.T) {
+	ctx := context.Background()
+
+	claim := &secretfactoryv1alpha1.SecretClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "tenant-a"},
 		Spec: secretfactoryv1alpha1.SecretClaimSpec{
 			SecretName: "my-secret",
 			SecretType: corev1.SecretTypeOpaque,
 			Immutable:  ptr.To(false),
-			Policy: secretfactoryv1alpha1.PolicySpec{
-				CreateMode: "Always",
-			},
+			Policy:     secretfactoryv1alpha1.PolicySpec{CreateMode: "IfNotExists"},
 			Keys: []secretfactoryv1alpha1.KeySpec{
 				{
 					Name: "key1",
 					Generator: &secretfactoryv1alpha1.GeneratorConfig{
-						Random: &secretfactoryv1alpha1.RandomGenerator{
-							Length:   32,
-							Encoding: "base64",
+						Copy: &secretfactoryv1alpha1.CopyGenerator{
+							Namespace: "kube-system-secrets-ns",
+							Name:      "super-secret-source",
+							Key:       "token",
 						},
 					},
 				},
@@ -224,77 +374,47 @@ func TestReconcileExistingSecretWithAlwaysMode(t *testing.T) {
 		},
 	}
 
-	// Create fake client with pre-existing secret
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(existingSecret, claim).
-		Build()
+	r, cl := newTestReconciler(t, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
 
-	// Create reconciler with mock event recorder
-	mockRecorder := &mockEventRecorder{}
-	reconciler := &SecretClaimReconciler{
-		Client:   cl,
-		Scheme:   scheme.Scheme,
-		Recorder: mockRecorder,
-	}
+	result, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.True(t, isTerminal(err))
+	require.Equal(t, ctrl.Result{}, result)
 
-	req := ctrl.Request{
-		NamespacedName: types.NamespacedName{
-			Name:      claim.Name,
-			Namespace: claim.Namespace,
-		},
-	}
-
-	// Reconcile - should not skip generation since mode is "Always"
-	// (Even though we're not implementing generation yet, the short-circuit should not trigger)
-	result, err := reconciler.Reconcile(ctx, req)
-	if err != nil {
-		t.Errorf("Reconciliation failed: %v", err)
-	}
-	if result != (ctrl.Result{}) {
-		t.Errorf("Expected empty result, got %v", result)
-	}
-
-	// Verify the reconciliation did not return early due to IfNotExists check
-	// (The secret should still exist with original data since generation isn't implemented yet)
-	fetchedSecret := &corev1.Secret{}
-	secretKey := types.NamespacedName{
-		Name:      "my-secret",
-		Namespace: "test-ns-always",
-	}
-	if err := cl.Get(ctx, secretKey, fetchedSecret); err != nil {
-		t.Fatalf("Failed to fetch secret after reconciliation: %v", err)
-	}
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	cond := readyCondition(updatedClaim)
+	require.NotNil(t, cond)
+	require.Equal(t, "PolicyDenied", cond.Reason)
+	require.NotContains(t, cond.Message, "kube-system-secrets-ns")
+	require.NotContains(t, cond.Message, "super-secret-source")
 }
 
-func TestReconcileSecretNotFound(t *testing.T) {
+// --- Always mode + bao/copy key requeues at RefreshInterval (8.8) ---
+
+func TestReconcile_AlwaysModeWithCopyKey_RequeuesAtRefreshInterval(t *testing.T) {
 	ctx := context.Background()
 
-	// Register SecretFactory API types
-	if err := secretfactoryv1alpha1.AddToScheme(scheme.Scheme); err != nil {
-		t.Fatalf("Failed to add SecretFactory types to scheme: %v", err)
+	sourceSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "same-ns"},
+		Data:       map[string][]byte{"token": []byte("v")},
 	}
-
-	// Create a SecretClaim without a pre-existing secret
 	claim := &secretfactoryv1alpha1.SecretClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-claim",
-			Namespace: "test-ns-notfound",
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "same-ns"},
 		Spec: secretfactoryv1alpha1.SecretClaimSpec{
-			SecretName: "nonexistent-secret",
+			SecretName: "my-secret",
 			SecretType: corev1.SecretTypeOpaque,
 			Immutable:  ptr.To(false),
-			Policy: secretfactoryv1alpha1.PolicySpec{
-				CreateMode: "IfNotExists",
-			},
+			Policy:     secretfactoryv1alpha1.PolicySpec{CreateMode: "Always"},
 			Keys: []secretfactoryv1alpha1.KeySpec{
 				{
 					Name: "key1",
 					Generator: &secretfactoryv1alpha1.GeneratorConfig{
-						Random: &secretfactoryv1alpha1.RandomGenerator{
-							Length:   32,
-							Encoding: "base64",
+						Copy: &secretfactoryv1alpha1.CopyGenerator{
+							Namespace: "same-ns",
+							Name:      "source",
+							Key:       "token",
 						},
 					},
 				},
@@ -302,233 +422,309 @@ func TestReconcileSecretNotFound(t *testing.T) {
 		},
 	}
 
-	// Create fake client without pre-existing secret
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(claim).
-		Build()
+	r, _ := newTestReconciler(t, claim, sourceSecret)
+	r.Config.RefreshInterval = 15 * time.Minute
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
 
-	// Create reconciler with mock event recorder
-	mockRecorder := &mockEventRecorder{}
-	reconciler := &SecretClaimReconciler{
-		Client:   cl,
-		Scheme:   scheme.Scheme,
-		Recorder: mockRecorder,
-	}
-
-	req := ctrl.Request{
-		NamespacedName: types.NamespacedName{
-			Name:      claim.Name,
-			Namespace: claim.Namespace,
-		},
-	}
-
-	// Reconcile - should not error and should proceed (since secret doesn't exist)
-	result, err := reconciler.Reconcile(ctx, req)
-	if err != nil {
-		t.Errorf("Reconciliation failed: %v", err)
-	}
-	if result != (ctrl.Result{}) {
-		t.Errorf("Expected empty result, got %v", result)
-	}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, r.Config.RefreshInterval, result.RequeueAfter)
 }
 
-func TestReconcileAddsManagedLabels(t *testing.T) {
+// --- NeedsStamp: adding rotation to an existing secret stamps LastRotation
+// without rotating (A-M2) ---
+
+func TestReconcile_RotationAddedToExisting_StampsWithoutRotating(t *testing.T) {
 	ctx := context.Background()
 
-	// Register SecretFactory API types
-	if err := secretfactoryv1alpha1.AddToScheme(scheme.Scheme); err != nil {
-		t.Fatalf("Failed to add SecretFactory types to scheme: %v", err)
-	}
-
-	// Create a SecretClaim without a pre-existing secret
 	claim := &secretfactoryv1alpha1.SecretClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-claim-with-labels",
-			Namespace: "test-ns-labels",
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns"},
 		Spec: secretfactoryv1alpha1.SecretClaimSpec{
-			SecretName: "managed-secret",
+			SecretName: "my-secret",
 			SecretType: corev1.SecretTypeOpaque,
 			Immutable:  ptr.To(false),
-			Policy: secretfactoryv1alpha1.PolicySpec{
-				CreateMode: "IfNotExists",
-			},
+			Policy:     secretfactoryv1alpha1.PolicySpec{CreateMode: "IfNotExists"},
 			Keys: []secretfactoryv1alpha1.KeySpec{
-				{
-					Name: "key1",
-					Generator: &secretfactoryv1alpha1.GeneratorConfig{
-						Random: &secretfactoryv1alpha1.RandomGenerator{
-							Length:   32,
-							Encoding: "base64",
-						},
-					},
-				},
+				{Name: "key1", Generator: &secretfactoryv1alpha1.GeneratorConfig{
+					Random: &secretfactoryv1alpha1.RandomGenerator{Length: 32, Encoding: "base64"},
+				}},
 			},
+			Rotation: &secretfactoryv1alpha1.RotationSpec{MaxAge: "24h"},
 		},
 	}
-
-	// Create fake client without pre-existing secret
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(claim).
-		Build()
-
-	// Create reconciler with mock event recorder
-	mockRecorder := &mockEventRecorder{}
-	reconciler := &SecretClaimReconciler{
-		Client:   cl,
-		Scheme:   scheme.Scheme,
-		Recorder: mockRecorder,
-	}
-
-	req := ctrl.Request{
-		NamespacedName: types.NamespacedName{
-			Name:      claim.Name,
-			Namespace: claim.Namespace,
-		},
-	}
-
-	// Reconcile
-	result, err := reconciler.Reconcile(ctx, req)
-	if err != nil {
-		t.Errorf("Reconciliation failed: %v", err)
-	}
-	if result != (ctrl.Result{}) {
-		t.Errorf("Expected empty result, got %v", result)
-	}
-
-	// Fetch the created secret and verify labels
-	createdSecret := &corev1.Secret{}
-	secretKey := types.NamespacedName{
-		Name:      "managed-secret",
-		Namespace: "test-ns-labels",
-	}
-	if err := cl.Get(ctx, secretKey, createdSecret); err != nil {
-		t.Fatalf("Failed to fetch created secret: %v", err)
-	}
-
-	// Verify management labels exist
-	if val, ok := createdSecret.Labels["secretfactory.io/managed"]; !ok || val != "true" {
-		t.Errorf("Expected label secretfactory.io/managed=true, got %v", createdSecret.Labels)
-	}
-
-	if val, ok := createdSecret.Labels["secretfactory.io/claim-name"]; !ok || val != "test-claim-with-labels" {
-		t.Errorf("Expected label secretfactory.io/claim-name=test-claim-with-labels, got %q", val)
-	}
-
-	if val, ok := createdSecret.Labels["secretfactory.io/claim-namespace"]; !ok || val != "test-ns-labels" {
-		t.Errorf("Expected label secretfactory.io/claim-namespace=test-ns-labels, got %q", val)
-	}
-
-	// Verify annotations
-	if val, ok := createdSecret.Annotations["secretfactory.io/controller-version"]; !ok || val != "v1alpha1" {
-		t.Errorf("Expected annotation secretfactory.io/controller-version=v1alpha1, got %q", val)
-	}
-}
-
-func TestReconcileUpdatesLabelsOnExistingSecret(t *testing.T) {
-	ctx := context.Background()
-
-	// Register SecretFactory API types
-	if err := secretfactoryv1alpha1.AddToScheme(scheme.Scheme); err != nil {
-		t.Fatalf("Failed to add SecretFactory types to scheme: %v", err)
-	}
-
-	// Create a pre-existing secret without labels
 	existingSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "unlabeled-secret",
-			Namespace: "test-ns-update-labels",
+			Name:      "my-secret",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				"secretfactory.io/managed":         "true",
+				"secretfactory.io/claim-name":      "test-claim",
+				"secretfactory.io/claim-namespace": "test-ns",
+			},
+			Annotations: map[string]string{"secretfactory.io/controller-version": "v1alpha1"},
 		},
 		Type: corev1.SecretTypeOpaque,
-		Data: map[string][]byte{
-			"key1": []byte("original-value"),
-		},
+		Data: map[string][]byte{"key1": []byte("original-value")},
 	}
+	require.NoError(t, controllerutil.SetControllerReference(claim, existingSecret, newCtrlTestScheme(t)))
+	// claim.Status.Rotation is nil: rotation was just added, never stamped.
 
-	// Create a SecretClaim with Always mode
-	claim := &secretfactoryv1alpha1.SecretClaim{
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Greater(t, result.RequeueAfter, time.Duration(0))
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	require.NotNil(t, updatedClaim.Status.Rotation)
+	require.NotNil(t, updatedClaim.Status.Rotation.LastRotation)
+	require.EqualValues(t, 0, updatedClaim.Status.Rotation.RotationCount, "stamping must not count as a rotation")
+
+	// The secret data itself must be untouched by the stamp-only pass.
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns"}, fetched))
+	require.Equal(t, "original-value", string(fetched.Data["key1"]))
+}
+
+// --- APIReader fallback: an unlabeled pre-existing Secret invisible to the
+// (label-filtered, per D3) cached Client must still be found via APIReader ---
+
+func TestReconcile_UnmanagedSecret_FoundViaAPIReaderFallback(t *testing.T) {
+	ctx := context.Background()
+
+	scheme := newCtrlTestScheme(t)
+	claim := basicRandomClaim("bridge-claim", "matrix", "bridge-secrets", "IfNotExists")
+	// r.Client only knows about the claim - simulating a label-filtered cache
+	// that never saw the unlabeled Secret.
+	cachedClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&secretfactoryv1alpha1.SecretClaim{}).
+		WithObjects(claim).
+		Build()
+
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "bridge-secrets", Namespace: "matrix"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key1": []byte("original-value")},
+	}
+	apiReaderClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(existingSecret).
+		Build()
+
+	r := &SecretClaimReconciler{
+		Client:    cachedClient,
+		APIReader: apiReaderClient,
+		Scheme:    scheme,
+		Recorder:  &record.FakeRecorder{Events: make(chan string, 100)},
+		Config:    &config.Config{},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, result)
+
+	// Must not have attempted to create a Secret via the cached client.
+	err = cachedClient.Get(ctx, types.NamespacedName{Name: "bridge-secrets", Namespace: "matrix"}, &corev1.Secret{})
+	require.True(t, apierrors.IsNotFound(err))
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cachedClient.Get(ctx, req.NamespacedName, updatedClaim))
+	cond := readyCondition(updatedClaim)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionTrue, cond.Status)
+	require.Equal(t, "SecretExistsUnmanaged", cond.Reason)
+}
+
+// --- IfNotExists + unmanaged Secret + manual rotate annotation -> SecretNotOwned,
+// no write (8.5 case 4 treats an explicit rotate request the same as Always) ---
+
+func TestReconcile_UnmanagedSecret_IfNotExists_RotateAnnotation_Rejected(t *testing.T) {
+	ctx := context.Background()
+
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-secret", Namespace: "test-ns"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key1": []byte("original-value")},
+	}
+	claim := basicRandomClaim("test-claim", "test-ns", "my-secret", "IfNotExists")
+	claim.Annotations = map[string]string{"secretfactory.io/rotate": "now"}
+
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+	originalRV := existingSecret.ResourceVersion
+
+	result, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.True(t, isTerminal(err))
+	require.Equal(t, ctrl.Result{}, result)
+
+	fetched := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "my-secret", Namespace: "test-ns"}, fetched))
+	require.Equal(t, originalRV, fetched.ResourceVersion)
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	require.Equal(t, "SecretNotOwned", readyCondition(updatedClaim).Reason)
+}
+
+// --- Manual rotate annotation with no spec.rotation configured still forces a
+// one-off rotation (8.7), and the annotation is cleared afterwards so a second
+// reconcile does not rotate again ---
+
+func TestReconcile_ManualRotateAnnotation_NoSpecRotation(t *testing.T) {
+	ctx := context.Background()
+
+	claim := basicRandomClaim("test-claim", "test-ns", "my-secret", "Always")
+	claim.Annotations = map[string]string{"secretfactory.io/rotate": "now"}
+	existingSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "label-update-claim",
-			Namespace: "test-ns-update-labels",
+			Name:      "my-secret",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				"secretfactory.io/managed":         "true",
+				"secretfactory.io/claim-name":      "test-claim",
+				"secretfactory.io/claim-namespace": "test-ns",
+			},
+			Annotations: map[string]string{"secretfactory.io/controller-version": "v1alpha1"},
 		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"key1": []byte("original-value")},
+	}
+	require.NoError(t, controllerutil.SetControllerReference(claim, existingSecret, newCtrlTestScheme(t)))
+
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	require.NotNil(t, updatedClaim.Status.Rotation)
+	require.EqualValues(t, 1, updatedClaim.Status.Rotation.RotationCount)
+	require.NotContains(t, updatedClaim.Annotations, "secretfactory.io/rotate")
+	require.Equal(t, "SecretRotated", readyCondition(updatedClaim).Reason)
+
+	// Second reconcile: annotation is gone, no spec.rotation - must not rotate again.
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	reclaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, reclaim))
+	require.EqualValues(t, 1, reclaim.Status.Rotation.RotationCount, "must not rotate again without the annotation")
+}
+
+// --- A rotation that fails generation must not be recorded as done, so it's
+// retried instead of skipped until the next window ---
+
+func TestReconcile_FailedRotation_DoesNotPersistCount(t *testing.T) {
+	ctx := context.Background()
+
+	claim := &secretfactoryv1alpha1.SecretClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "test-ns"},
 		Spec: secretfactoryv1alpha1.SecretClaimSpec{
-			SecretName: "unlabeled-secret",
+			SecretName: "my-secret",
 			SecretType: corev1.SecretTypeOpaque,
 			Immutable:  ptr.To(false),
-			Policy: secretfactoryv1alpha1.PolicySpec{
-				CreateMode: "Always",
-			},
+			Policy:     secretfactoryv1alpha1.PolicySpec{CreateMode: "Always"},
 			Keys: []secretfactoryv1alpha1.KeySpec{
 				{
 					Name: "key1",
 					Generator: &secretfactoryv1alpha1.GeneratorConfig{
-						Random: &secretfactoryv1alpha1.RandomGenerator{
-							Length:   32,
-							Encoding: "base64",
+						Copy: &secretfactoryv1alpha1.CopyGenerator{
+							Namespace: "test-ns",
+							Name:      "missing-source",
+							Key:       "token",
 						},
 					},
 				},
 			},
+			Rotation: &secretfactoryv1alpha1.RotationSpec{MaxAge: "1h"},
 		},
 	}
+	twoHoursAgo := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	claim.Status.Rotation = &secretfactoryv1alpha1.RotationStatus{LastRotation: &twoHoursAgo, RotationCount: 3}
 
-	// Create fake client with pre-existing secret
-	cl := fake.NewClientBuilder().
-		WithScheme(scheme.Scheme).
-		WithObjects(existingSecret, claim).
-		Build()
-
-	// Create reconciler with mock event recorder
-	mockRecorder := &mockEventRecorder{}
-	reconciler := &SecretClaimReconciler{
-		Client:   cl,
-		Scheme:   scheme.Scheme,
-		Recorder: mockRecorder,
-	}
-
-	req := ctrl.Request{
-		NamespacedName: types.NamespacedName{
-			Name:      claim.Name,
-			Namespace: claim.Namespace,
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-secret",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				"secretfactory.io/managed":         "true",
+				"secretfactory.io/claim-name":      "test-claim",
+				"secretfactory.io/claim-namespace": "test-ns",
+			},
+			Annotations: map[string]string{"secretfactory.io/controller-version": "v1alpha1"},
 		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{"key1": []byte("original-value")},
 	}
+	require.NoError(t, controllerutil.SetControllerReference(claim, existingSecret, newCtrlTestScheme(t)))
 
-	// Reconcile
-	result, err := reconciler.Reconcile(ctx, req)
-	if err != nil {
-		t.Errorf("Reconciliation failed: %v", err)
-	}
-	if result != (ctrl.Result{}) {
-		t.Errorf("Expected empty result, got %v", result)
-	}
+	r, cl := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
 
-	// Fetch the updated secret and verify labels were added
-	updatedSecret := &corev1.Secret{}
-	secretKey := types.NamespacedName{
-		Name:      "unlabeled-secret",
-		Namespace: "test-ns-update-labels",
-	}
-	if err := cl.Get(ctx, secretKey, updatedSecret); err != nil {
-		t.Fatalf("Failed to fetch updated secret: %v", err)
-	}
+	_, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
 
-	// Verify management labels were added
-	if val, ok := updatedSecret.Labels["secretfactory.io/managed"]; !ok || val != "true" {
-		t.Errorf("Expected label secretfactory.io/managed=true, got %v", updatedSecret.Labels)
-	}
+	updatedClaim := &secretfactoryv1alpha1.SecretClaim{}
+	require.NoError(t, cl.Get(ctx, req.NamespacedName, updatedClaim))
+	require.EqualValues(t, 3, updatedClaim.Status.Rotation.RotationCount, "failed rotation must not be recorded as done")
+	require.Equal(t, twoHoursAgo.Unix(), updatedClaim.Status.Rotation.LastRotation.Unix())
+}
 
-	if val, ok := updatedSecret.Labels["secretfactory.io/claim-name"]; !ok || val != "label-update-claim" {
-		t.Errorf("Expected label secretfactory.io/claim-name=label-update-claim, got %q", val)
-	}
+func TestReconcile_TypeChangeRejected(t *testing.T) {
+	ctx := context.Background()
 
-	if val, ok := updatedSecret.Labels["secretfactory.io/claim-namespace"]; !ok || val != "test-ns-update-labels" {
-		t.Errorf("Expected label secretfactory.io/claim-namespace=test-ns-update-labels, got %q", val)
+	claim := basicRandomClaim("test-claim", "test-ns", "my-secret", "Always")
+	claim.Spec.SecretType = corev1.SecretTypeTLS
+	existingSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-secret", Namespace: "test-ns"},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"key1": []byte("v")},
 	}
+	require.NoError(t, controllerutil.SetControllerReference(claim, existingSecret, newCtrlTestScheme(t)))
 
-	// Verify annotations
-	if val, ok := updatedSecret.Annotations["secretfactory.io/controller-version"]; !ok || val != "v1alpha1" {
-		t.Errorf("Expected annotation secretfactory.io/controller-version=v1alpha1, got %q", val)
+	r, _ := newTestReconciler(t, existingSecret, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+
+	result, err := r.Reconcile(ctx, req)
+	require.Error(t, err)
+	require.True(t, isTerminal(err))
+	require.Equal(t, ctrl.Result{}, result)
+}
+
+func TestReconcile_SecretMetadata_AppliedAndRestored(t *testing.T) {
+	ctx := context.Background()
+
+	claim := basicRandomClaim("ca-claim", "platform", "client-ca", "Always")
+	claim.Spec.SecretMetadata = &secretfactoryv1alpha1.SecretMetadata{
+		Labels:      map[string]string{"cnpg.io/reload": "true"},
+		Annotations: map[string]string{"example.com/note": "x"},
 	}
+	r, cl := newTestReconciler(t, claim)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+	key := types.NamespacedName{Name: "client-ca", Namespace: "platform"}
+
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	secret := &corev1.Secret{}
+	require.NoError(t, cl.Get(ctx, key, secret))
+	require.Equal(t, "true", secret.Labels["cnpg.io/reload"])
+	require.Equal(t, "true", secret.Labels["secretfactory.io/managed"])
+	require.Equal(t, "x", secret.Annotations["example.com/note"])
+	require.Equal(t, "v1alpha1", secret.Annotations["secretfactory.io/controller-version"])
+
+	// A label stripped out-of-band is restored even though the data is unchanged.
+	delete(secret.Labels, "cnpg.io/reload")
+	secret.Labels["unrelated"] = "kept"
+	require.NoError(t, cl.Update(ctx, secret))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, cl.Get(ctx, key, secret))
+	require.Equal(t, "true", secret.Labels["cnpg.io/reload"])
+	require.Equal(t, "kept", secret.Labels["unrelated"])
 }

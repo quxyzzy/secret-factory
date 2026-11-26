@@ -10,216 +10,166 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	secretfactoryv1alpha1 "github.com/quxyzzy/secret-factory/api/v1alpha1"
+	"github.com/quxyzzy/secret-factory/internal/config"
 	"github.com/stretchr/testify/require"
 )
+
+func newCopyTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
+	return scheme
+}
 
 func TestGenerateCopy_SameNamespace(t *testing.T) {
 	ctx := context.Background()
 	namespace := "default"
 
-	// Create a source secret with a unique name for this test
 	sourceSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "source-secret-same-ns",
-			Namespace: namespace,
-		},
-		Data: map[string][]byte{
-			"password": []byte("secret-password"),
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "source-secret-same-ns", Namespace: namespace},
+		Data:       map[string][]byte{"password": []byte("secret-password")},
 	}
 
-	// Setup fake client with scheme and objects
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sourceSecret).Build()
+	c := fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).WithObjects(sourceSecret).Build()
 
-	// Copy from same namespace (always allowed)
-	spec := &secretfactoryv1alpha1.CopyGenerator{
-		Namespace: namespace,
-		Name:      "source-secret-same-ns",
-		Key:       "password",
-	}
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: namespace, Name: "source-secret-same-ns", Key: "password"}
+	deps := Deps{Reader: c, Policy: &config.Policy{}, Namespace: namespace}
 
-	result, err := GenerateCopy(ctx, c, spec, []string{}, namespace)
+	result, err := GenerateCopy(ctx, deps, spec)
 	require.NoError(t, err)
 	require.Equal(t, "secret-password", result)
 }
 
-func TestGenerateCopy_AllowedNamespace(t *testing.T) {
+func TestGenerateCopy_AllowedByConfigPolicy(t *testing.T) {
 	ctx := context.Background()
 	currentNamespace := "default"
 	sourceNamespace := "allowed-ns-1"
 
-	// Create the source namespace
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: sourceNamespace,
-		},
-	}
-
-	// Create a source secret
 	sourceSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "source-secret-allowed",
-			Namespace: sourceNamespace,
-		},
-		Data: map[string][]byte{
-			"token": []byte("my-token-value"),
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "source-secret-allowed", Namespace: sourceNamespace},
+		Data:       map[string][]byte{"token": []byte("my-token-value")},
 	}
 
-	// Setup fake client with scheme and objects
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, sourceSecret).Build()
+	c := fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).WithObjects(sourceSecret).Build()
 
-	// Copy from allowed namespace
-	spec := &secretfactoryv1alpha1.CopyGenerator{
-		Namespace: sourceNamespace,
-		Name:      "source-secret-allowed",
-		Key:       "token",
-	}
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: sourceNamespace, Name: "source-secret-allowed", Key: "token"}
+	policy := &config.Policy{Copy: config.CopyPolicy{currentNamespace: {sourceNamespace}}}
+	deps := Deps{Reader: c, Policy: policy, Namespace: currentNamespace}
 
-	allowedNamespaces := []string{sourceNamespace}
-	result, err := GenerateCopy(ctx, c, spec, allowedNamespaces, currentNamespace)
+	result, err := GenerateCopy(ctx, deps, spec)
 	require.NoError(t, err)
 	require.Equal(t, "my-token-value", result)
 }
 
-func TestGenerateCopy_DeniedNamespace(t *testing.T) {
+func TestGenerateCopy_DeniedByConfigPolicy(t *testing.T) {
 	ctx := context.Background()
 	currentNamespace := "default"
 	sourceNamespace := "denied-ns-1"
 
-	// Create the source namespace
-	ns := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: sourceNamespace,
-		},
-	}
-
-	// Create a source secret (even though we won't access it due to policy)
 	sourceSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "source-secret-denied",
-			Namespace: sourceNamespace,
-		},
-		Data: map[string][]byte{
-			"data": []byte("secret"),
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "source-secret-denied", Namespace: sourceNamespace},
+		Data:       map[string][]byte{"data": []byte("secret")},
 	}
 
-	// Setup fake client with scheme and objects
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ns, sourceSecret).Build()
+	c := fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).WithObjects(sourceSecret).Build()
 
-	// Try to copy from denied namespace
-	spec := &secretfactoryv1alpha1.CopyGenerator{
-		Namespace: sourceNamespace,
-		Name:      "source-secret-denied",
-		Key:       "data",
-	}
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: sourceNamespace, Name: "source-secret-denied", Key: "data"}
+	// No config policy entry at all for currentNamespace -> denied regardless of claim allowCopyFrom.
+	deps := Deps{Reader: c, Policy: &config.Policy{}, Namespace: currentNamespace, AllowCopyFrom: []string{sourceNamespace}}
 
-	// allowedNamespaces doesn't include sourceNamespace
-	allowedNamespaces := []string{"allowed-namespace"}
-	result, err := GenerateCopy(ctx, c, spec, allowedNamespaces, currentNamespace)
+	result, err := GenerateCopy(ctx, deps, spec)
 	require.Error(t, err)
 	require.Equal(t, "", result)
-	require.Contains(t, err.Error(), "not allowed for copy")
+	require.ErrorIs(t, err, ErrPolicyDenied)
+}
+
+// TestGenerateCopy_ClaimCannotWidenPolicy is the S-C1 attack scenario: a claim
+// lists an unauthorized namespace in its own allowCopyFrom, but operator config
+// policy never granted it - must still be denied.
+func TestGenerateCopy_ClaimCannotWidenPolicy(t *testing.T) {
+	ctx := context.Background()
+	deps := Deps{
+		Reader:        fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).Build(),
+		Policy:        &config.Policy{}, // no copy policy configured anywhere
+		Namespace:     "default",
+		AllowCopyFrom: []string{"secret-ns"},
+	}
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: "secret-ns", Name: "whatever", Key: "k"}
+
+	_, err := GenerateCopy(ctx, deps, spec)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrPolicyDenied)
+}
+
+func TestGenerateCopy_ClaimNarrowsAllowedPolicy(t *testing.T) {
+	ctx := context.Background()
+	currentNamespace := "default"
+	sourceNamespace := "allowed-ns-1"
+
+	// Config policy allows the copy, but claim's own allowCopyFrom doesn't list it.
+	policy := &config.Policy{Copy: config.CopyPolicy{currentNamespace: {sourceNamespace}}}
+	deps := Deps{
+		Reader:        fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).Build(),
+		Policy:        policy,
+		Namespace:     currentNamespace,
+		AllowCopyFrom: []string{"some-other-ns"},
+	}
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: sourceNamespace, Name: "whatever", Key: "k"}
+
+	_, err := GenerateCopy(ctx, deps, spec)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrPolicyDenied)
 }
 
 func TestGenerateCopy_SecretNotFound(t *testing.T) {
 	ctx := context.Background()
 	namespace := "default"
 
-	// Setup fake client with scheme but no objects
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	c := fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).Build()
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: namespace, Name: "nonexistent-secret", Key: "password"}
+	deps := Deps{Reader: c, Policy: &config.Policy{}, Namespace: namespace}
 
-	// Don't create any secret
-	spec := &secretfactoryv1alpha1.CopyGenerator{
-		Namespace: namespace,
-		Name:      "nonexistent-secret",
-		Key:       "password",
-	}
-
-	result, err := GenerateCopy(ctx, c, spec, []string{}, namespace)
+	result, err := GenerateCopy(ctx, deps, spec)
 	require.Error(t, err)
 	require.Equal(t, "", result)
-	require.Contains(t, err.Error(), "not found in namespace")
+	require.ErrorIs(t, err, ErrSourceUnavailable)
 }
 
 func TestGenerateCopy_KeyNotFound(t *testing.T) {
 	ctx := context.Background()
 	namespace := "default"
 
-	// Create a source secret with a different key
 	sourceSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "source-secret-keynotfound",
-			Namespace: namespace,
-		},
-		Data: map[string][]byte{
-			"password": []byte("secret-password"),
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "source-secret-keynotfound", Namespace: namespace},
+		Data:       map[string][]byte{"password": []byte("secret-password")},
 	}
+	c := fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).WithObjects(sourceSecret).Build()
 
-	// Setup fake client with scheme and objects
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sourceSecret).Build()
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: namespace, Name: "source-secret-keynotfound", Key: "nonexistent-key"}
+	deps := Deps{Reader: c, Policy: &config.Policy{}, Namespace: namespace}
 
-	// Try to copy a non-existent key
-	spec := &secretfactoryv1alpha1.CopyGenerator{
-		Namespace: namespace,
-		Name:      "source-secret-keynotfound",
-		Key:       "nonexistent-key",
-	}
-
-	result, err := GenerateCopy(ctx, c, spec, []string{}, namespace)
+	result, err := GenerateCopy(ctx, deps, spec)
 	require.Error(t, err)
 	require.Equal(t, "", result)
-	require.Contains(t, err.Error(), "key")
-	require.Contains(t, err.Error(), "not found")
+	require.ErrorIs(t, err, ErrSourceUnavailable)
 }
 
 func TestGenerateCopy_EmptyValue(t *testing.T) {
 	ctx := context.Background()
 	namespace := "default"
 
-	// Create a source secret with an empty value
 	sourceSecret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "source-secret-empty",
-			Namespace: namespace,
-		},
-		Data: map[string][]byte{
-			"password": []byte(""),
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "source-secret-empty", Namespace: namespace},
+		Data:       map[string][]byte{"password": []byte("")},
 	}
+	c := fake.NewClientBuilder().WithScheme(newCopyTestScheme(t)).WithObjects(sourceSecret).Build()
 
-	// Setup fake client with scheme and objects
-	scheme := runtime.NewScheme()
-	require.NoError(t, corev1.AddToScheme(scheme))
-	require.NoError(t, secretfactoryv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sourceSecret).Build()
+	spec := &secretfactoryv1alpha1.CopyGenerator{Namespace: namespace, Name: "source-secret-empty", Key: "password"}
+	deps := Deps{Reader: c, Policy: &config.Policy{}, Namespace: namespace}
 
-	// Try to copy the empty value
-	spec := &secretfactoryv1alpha1.CopyGenerator{
-		Namespace: namespace,
-		Name:      "source-secret-empty",
-		Key:       "password",
-	}
-
-	result, err := GenerateCopy(ctx, c, spec, []string{}, namespace)
+	result, err := GenerateCopy(ctx, deps, spec)
 	require.Error(t, err)
 	require.Equal(t, "", result)
-	require.Contains(t, err.Error(), "empty")
+	require.ErrorIs(t, err, ErrSourceUnavailable)
 }

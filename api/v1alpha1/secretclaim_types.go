@@ -14,7 +14,7 @@ type SecretClaimSpec struct {
 
 	// secretType is the type of the secret (e.g., Opaque, kubernetes.io/basic-auth)
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:validation:Enum="";Opaque;kubernetes.io/basic-auth;kubernetes.io/ssh-auth;kubernetes.io/tls;bootstrap.kubernetes.io/token;kubernetes.io/dockercfg;kubernetes.io/dockerconfigjson;kubernetes.io/service-account-token
+	// +kubebuilder:validation:Enum="";Opaque;kubernetes.io/basic-auth;kubernetes.io/ssh-auth;kubernetes.io/tls;kubernetes.io/dockercfg;kubernetes.io/dockerconfigjson
 	// +kubebuilder:default=Opaque
 	SecretType corev1.SecretType `json:"secretType,omitempty"`
 
@@ -25,6 +25,7 @@ type SecretClaimSpec struct {
 	// keys is the list of keys to generate for this secret
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
 	Keys []KeySpec `json:"keys"`
 
 	// policy controls how the secret is created and managed
@@ -34,9 +35,29 @@ type SecretClaimSpec struct {
 	// rotation defines the rotation policy for this secret
 	// +kubebuilder:validation:Optional
 	Rotation *RotationSpec `json:"rotation,omitempty"`
+
+	// secretMetadata adds labels and annotations to the generated Secret, e.g.
+	// cnpg.io/reload for CNPG to pick up changes. Additive: keys removed here are
+	// not removed from an existing Secret. The secretfactory.io/ prefix is reserved.
+	// +kubebuilder:validation:Optional
+	SecretMetadata *SecretMetadata `json:"secretMetadata,omitempty"`
+}
+
+// SecretMetadata holds extra metadata applied to the generated Secret
+// +kubebuilder:validation:XValidation:rule="!has(self.labels) || self.labels.all(k, !k.startsWith('secretfactory.io/'))",message="labels must not use the reserved secretfactory.io/ prefix"
+// +kubebuilder:validation:XValidation:rule="!has(self.annotations) || self.annotations.all(k, !k.startsWith('secretfactory.io/'))",message="annotations must not use the reserved secretfactory.io/ prefix"
+type SecretMetadata struct {
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxProperties=32
+	Labels map[string]string `json:"labels,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxProperties=32
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 // KeySpec defines a single key to generate in the secret
+// +kubebuilder:validation:XValidation:rule="has(self.generator) != has(self.secretClass)",message="exactly one of generator or secretClass must be set"
 type KeySpec struct {
 	// name is the key name in the secret data map
 	// +kubebuilder:validation:Required
@@ -54,18 +75,15 @@ type KeySpec struct {
 	SecretClass *SecretClassReference `json:"secretClass,omitempty"`
 }
 
-// SecretClassReference points to a SecretClass
+// SecretClassReference points to a SecretClass in the same namespace as the SecretClaim
 type SecretClassReference struct {
 	// name of the SecretClass
 	// +kubebuilder:validation:Required
 	Name string `json:"name"`
-
-	// namespace of the SecretClass (optional, defaults to SecretClaim namespace)
-	// +kubebuilder:validation:Optional
-	Namespace string `json:"namespace,omitempty"`
 }
 
 // GeneratorConfig defines how to generate a secret value
+// +kubebuilder:validation:XValidation:rule="[has(self.random),has(self.password),has(self.template),has(self.copy),has(self.bao),has(self.dcrClient)].filter(x, x).size() == 1",message="exactly one of random, password, template, copy, bao, dcrClient must be set"
 type GeneratorConfig struct {
 	// random generates a random string of specified length
 	// +kubebuilder:validation:Optional
@@ -82,6 +100,14 @@ type GeneratorConfig struct {
 	// copy copies a value from another secret
 	// +kubebuilder:validation:Optional
 	Copy *CopyGenerator `json:"copy,omitempty"`
+
+	// bao fetches a value from OpenBao KV using Kubernetes auth
+	// +kubebuilder:validation:Optional
+	Bao *BaoGenerator `json:"bao,omitempty"`
+
+	// dcrClient registers an OIDC Dynamic Client and returns client_id + client_secret
+	// +kubebuilder:validation:Optional
+	DcrClient *DcrClientGenerator `json:"dcrClient,omitempty"`
 }
 
 // RandomGenerator generates random byte sequences
@@ -134,10 +160,13 @@ type PasswordGenerator struct {
 
 // TemplateGenerator generates values from template strings
 type TemplateGenerator struct {
-	// template is the template string with variable placeholders
-	// Variables are referenced as {{.KeyName}} and replaced with values from other keys
+	// template is the template string with variable placeholders.
+	// Variables are referenced as {{.KeyName}} or {{ .KeyName }} (optional whitespace,
+	// leading dot required) and replaced with values from other keys. No other template
+	// syntax (if/range/printf/etc.) is supported.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=16384
 	Template string `json:"template"`
 }
 
@@ -147,17 +176,61 @@ type CopyGenerator struct {
 	// Can only copy from namespaces allowed by the policy
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Namespace string `json:"namespace"`
 
 	// name is the name of the source secret
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
 
 	// key is the key within the source secret to copy
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	Key string `json:"key"`
+}
+
+// BaoGenerator fetches a value from OpenBao KV using Kubernetes service account auth
+// +kubebuilder:validation:XValidation:rule="!self.path.contains('..') && !self.path.startsWith('/') && !self.path.contains('//')",message="path must not contain '..', a leading '/', or '//'"
+type BaoGenerator struct {
+	// path is the KV path to read (e.g., "kv/data/myapp/config"); must be a path the
+	// operator policy allows for the claim's namespace. KV v2 paths (containing
+	// "/data/") have their data.data envelope unwrapped automatically.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Path string `json:"path"`
+
+	// key is the field name within the KV secret to return
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Key string `json:"key"`
+}
+
+// DcrClientGenerator registers an OIDC Dynamic Client (RFC 7591) and returns JSON
+// containing client_id and client_secret
+type DcrClientGenerator struct {
+	// provider is the name of a DCR provider defined in the operator policy config
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Provider string `json:"provider"`
+
+	// clientName is the human-readable name for the OIDC client
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	ClientName string `json:"clientName"`
+
+	// redirectURIs is the list of allowed redirect URIs for the OIDC client
+	// +kubebuilder:validation:Optional
+	RedirectURIs []string `json:"redirectURIs,omitempty"`
+
+	// grantTypes is the list of OAuth2 grant types to request
+	// +kubebuilder:validation:Optional
+	GrantTypes []string `json:"grantTypes,omitempty"`
 }
 
 // PolicySpec controls secret creation and management behavior
@@ -177,13 +250,15 @@ type PolicySpec struct {
 }
 
 // RotationSpec defines when secrets should be rotated
+// +kubebuilder:validation:XValidation:rule="!has(self.maxAge) || duration(self.maxAge) >= duration('1h')",message="maxAge must be at least 1h"
 type RotationSpec struct {
 	// schedule is a cron expression for rotation (e.g., "0 0 1 * *" for monthly)
 	// Mutually exclusive with maxAge
 	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxLength=128
 	Schedule string `json:"schedule,omitempty"`
 
-	// maxAge is the maximum duration before rotation (e.g., "2160h" for 90 days)
+	// maxAge is the maximum duration before rotation (e.g., "2160h" for 90 days); minimum 1h
 	// Mutually exclusive with schedule
 	// +kubebuilder:validation:Optional
 	MaxAge string `json:"maxAge,omitempty"`

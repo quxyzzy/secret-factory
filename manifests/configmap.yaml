@@ -10,4 +10,35 @@ data:
     metricsBindAddress: ":8080"
     healthProbeBindAddress: ":8081"
     leaderElection: false
-    allowedNamespaces: []
+    allowedNamespaces: []             # empty = all (minus denied)
+    deniedNamespaces:                 # default when key absent: [kube-system, kube-public, kube-node-lease, secretfactory-system]
+      - kube-system
+      - kube-public
+      - kube-node-lease
+      - secretfactory-system
+    refreshInterval: 1h               # requeue period for Always-mode claims with bao/copy keys; min 1m
+    reconcileTimeout: 30s
+    maxConcurrentReconciles: 2
+    bao:
+      address: https://openbao.openbao.svc.cluster.local:8200
+      role: secretfactory
+      tokenPath: /var/run/secrets/bao/token
+      caCertPath: ""                  # empty = trust system CA roots; set to a mounted CA bundle path for a private CA
+    policy:
+      copy: {}                        # claimNamespace -> allowed source namespaces (own namespace always allowed)
+        # myapp: [shared-secrets]
+      bao:
+        defaultPathPrefix: "kv/data/{namespace}/"   # "{namespace}" substituted with claim ns; "" disables default
+        paths: {}                     # claimNamespace -> allowed paths; entry ending in "/" is a prefix, else exact match
+          # myapp: [kv/data/common/smtp]
+      dcr:
+        providers: []
+          # - name: authentik
+          #   url: https://auth.example.com          # must be https
+          #   registrationPath: /application/o/register/
+          #   tokenBaoPath: kv/data/authentik/dcr    # read with operator identity; NOT subject to bao path policy
+          #   tokenBaoKey: token
+          #   allowedNamespaces: [some-ns]           # empty = no namespace may use it
+    provider:                         # CSI provider live-from-Bao mode
+      baoRoles: {}                    # pod namespace -> Bao k8s-auth role; unmapped namespace = refuse
+        # some-ns: some-ns-role

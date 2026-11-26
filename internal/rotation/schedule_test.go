@@ -205,6 +205,117 @@ func TestNextRotationTimeWithStatus(t *testing.T) {
 	})
 }
 
+func TestValidate(t *testing.T) {
+	t.Run("nil spec", func(t *testing.T) {
+		if err := Validate(nil); err != nil {
+			t.Errorf("expected no error, got %v", err)
+		}
+	})
+
+	t.Run("maxAge 1ms rejected", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{MaxAge: "1ms"}
+		if err := Validate(spec); err == nil {
+			t.Errorf("expected error for 1ms maxAge, got nil")
+		}
+	})
+
+	t.Run("maxAge -1h rejected", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{MaxAge: "-1h"}
+		if err := Validate(spec); err == nil {
+			t.Errorf("expected error for -1h maxAge, got nil")
+		}
+	})
+
+	t.Run("maxAge 59m rejected", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{MaxAge: "59m"}
+		if err := Validate(spec); err == nil {
+			t.Errorf("expected error for 59m maxAge, got nil")
+		}
+	})
+
+	t.Run("maxAge 1h accepted", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{MaxAge: "1h"}
+		if err := Validate(spec); err != nil {
+			t.Errorf("expected no error for 1h maxAge, got %v", err)
+		}
+	})
+
+	t.Run("schedule every minute rejected", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{Schedule: "* * * * *"}
+		if err := Validate(spec); err == nil {
+			t.Errorf("expected error for every-minute schedule, got nil")
+		}
+	})
+
+	t.Run("schedule daily accepted", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{Schedule: "0 3 * * *"}
+		if err := Validate(spec); err != nil {
+			t.Errorf("expected no error for daily schedule, got %v", err)
+		}
+	})
+
+	t.Run("invalid cron schedule rejected", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{Schedule: "invalid"}
+		if err := Validate(spec); err == nil {
+			t.Errorf("expected error for invalid cron, got nil")
+		}
+	})
+}
+
+func TestNeedsStamp(t *testing.T) {
+	t.Run("nil status", func(t *testing.T) {
+		if !NeedsStamp(nil) {
+			t.Errorf("expected true for nil status")
+		}
+	})
+
+	t.Run("nil LastRotation", func(t *testing.T) {
+		status := &secretfactoryv1alpha1.RotationStatus{}
+		if !NeedsStamp(status) {
+			t.Errorf("expected true for nil LastRotation")
+		}
+	})
+
+	t.Run("LastRotation set", func(t *testing.T) {
+		now := metav1.NewTime(time.Now())
+		status := &secretfactoryv1alpha1.RotationStatus{LastRotation: &now}
+		if NeedsStamp(status) {
+			t.Errorf("expected false when LastRotation is set")
+		}
+	})
+}
+
+func TestIsRotationDueNilLastRotationNeedsStamp(t *testing.T) {
+	t.Run("nil status: not due, next surfaced, stamp needed", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{MaxAge: "24h"}
+		isDue, next := IsRotationDue(spec, nil)
+		if isDue {
+			t.Errorf("expected false for never-rotated, got true")
+		}
+		if next.IsZero() {
+			t.Errorf("expected non-zero next rotation time for never-rotated spec")
+		}
+		if !NeedsStamp(nil) {
+			t.Errorf("expected NeedsStamp true for nil status")
+		}
+	})
+
+	t.Run("nil LastRotation field: not due, next surfaced, stamp needed", func(t *testing.T) {
+		spec := &secretfactoryv1alpha1.RotationSpec{Schedule: "0 3 * * *"}
+		status := &secretfactoryv1alpha1.RotationStatus{}
+		isDue, next := IsRotationDue(spec, status)
+		if isDue {
+			t.Errorf("expected false for never-rotated, got true")
+		}
+		if next.IsZero() {
+			t.Errorf("expected non-zero next rotation time for never-rotated spec")
+		}
+		if !NeedsStamp(status) {
+			t.Errorf("expected NeedsStamp true for status with nil LastRotation")
+		}
+	})
+}
+
 func TestRotationWithPointers(t *testing.T) {
 	t.Run("with pointer types", func(t *testing.T) {
 		maxAge := "24h"

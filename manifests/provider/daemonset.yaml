@@ -16,31 +16,56 @@ spec:
     spec:
       serviceAccountName: secretfactory-provider
       securityContext:
-        runAsNonRoot: false
-        runAsUser: 0
-        runAsGroup: 0
-        fsGroup: 0
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+      # kubelet creates the shared hostPath directory as root:root 0755, and the
+      # CSI driver expects the socket at its root. This one-shot init container
+      # hands the directory to the non-root provider.
+      - name: socket-dir-perms
+        image: ghcr.io/quxyzzy/secret-factory:v0.7.1
+        imagePullPolicy: IfNotPresent
+        args:
+        - --mode=socket-init
+        - --socket-init-dir=/provider
+        - --socket-init-uid=65532
+        - --socket-init-gid=65532
+        - --socket-init-mode=0750
+        volumeMounts:
+        - name: provider-socket
+          mountPath: /provider
+        securityContext:
+          runAsNonRoot: false
+          runAsUser: 0
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+            add: [CHOWN, FOWNER]
       containers:
       - name: provider
-        image: ghcr.io/quxyzzy/secret-factory:v0.3.3
+        image: ghcr.io/quxyzzy/secret-factory:v0.7.1
         imagePullPolicy: IfNotPresent
         args:
         - --mode=provider
         - --socket=/provider/secretfactory.sock
         - --trust-domain=cluster.local
         - --provider-file-mode=0440
-        ports:
-        - name: metrics
-          containerPort: 8080
-          protocol: TCP
+        - --config=/etc/secretfactory/config.yaml
         volumeMounts:
         - name: provider-socket
           mountPath: /provider
+        - name: config
+          mountPath: /etc/secretfactory
+          readOnly: true
         securityContext:
-          runAsUser: 0
-          runAsGroup: 0
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
           capabilities:
@@ -57,3 +82,6 @@ spec:
         hostPath:
           path: /etc/kubernetes/secrets-store-csi-providers
           type: DirectoryOrCreate
+      - name: config
+        configMap:
+          name: secretfactory-config
