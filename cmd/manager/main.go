@@ -158,7 +158,7 @@ func main() {
 		LeaderElection:         cfg.LeaderElection,
 		LeaderElectionID:       "secretfactory.io",
 		Cache: cache.Options{
-			// D3: only label-selected Secrets get a full informer cache; copy-source
+			// Only label-selected Secrets get a full informer cache; copy-source
 			// reads and unlabeled-secret existence checks go through APIReader instead.
 			ByObject: map[client.Object]cache.ByObject{
 				&corev1.Secret{}: {

@@ -347,7 +347,7 @@ func TestReconcile_NamespaceNotAllowed(t *testing.T) {
 // --- TypeChangeUnsupported ---
 
 // --- Policy denial: status message must never contain the denied source
-// namespace/path (D6) ---
+// namespace/path ---
 
 func TestReconcile_CopyPolicyDenied_MessageHasNoSourceDetails(t *testing.T) {
 	ctx := context.Background()
@@ -432,7 +432,7 @@ func TestReconcile_AlwaysModeWithCopyKey_RequeuesAtRefreshInterval(t *testing.T)
 }
 
 // --- NeedsStamp: adding rotation to an existing secret stamps LastRotation
-// without rotating (A-M2) ---
+// without rotating ---
 
 func TestReconcile_RotationAddedToExisting_StampsWithoutRotating(t *testing.T) {
 	ctx := context.Background()
@@ -489,7 +489,7 @@ func TestReconcile_RotationAddedToExisting_StampsWithoutRotating(t *testing.T) {
 }
 
 // --- APIReader fallback: an unlabeled pre-existing Secret invisible to the
-// (label-filtered, per D3) cached Client must still be found via APIReader ---
+// (label-filtered) cached Client must still be found via APIReader ---
 
 func TestReconcile_UnmanagedSecret_FoundViaAPIReaderFallback(t *testing.T) {
 	ctx := context.Background()

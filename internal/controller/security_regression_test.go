@@ -21,15 +21,14 @@ import (
 	"github.com/quxyzzy/secret-factory/internal/config"
 )
 
-// B12.2: re-run the reviews' concrete attacks end-to-end through Reconcile
+// Re-run concrete attacks end-to-end through Reconcile
 // (not just the generator-level unit tests already in internal/generator),
-// to prove the wiring in secretclaim_controller.go itself denies them. Each
-// test cites the review finding ID it reproduces.
+// to prove the wiring in secretclaim_controller.go itself denies them.
 
-// S-C1 (security review): a claim widens its own allowCopyFrom to a namespace
+// A claim widens its own allowCopyFrom to a namespace
 // the operator config never granted. Must be denied even though the attacker
-// fully controls the claim spec, exactly as in the review's attack YAML.
-func TestSecurityRegression_C1_CopyWidensAllowCopyFrom_DeniedEndToEnd(t *testing.T) {
+// fully controls the claim spec.
+func TestSecurityRegression_CopyWidensAllowCopyFrom_DeniedEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	claim := &secretfactoryv1alpha1.SecretClaim{
@@ -76,12 +75,12 @@ func TestSecurityRegression_C1_CopyWidensAllowCopyFrom_DeniedEndToEnd(t *testing
 	require.Error(t, cl.Get(ctx, types.NamespacedName{Name: "loot", Namespace: "tenant-a"}, &corev1.Secret{}))
 }
 
-// S-C2: a claim points a bao generator at auth/token/lookup-self to steal the
+// A claim points a bao generator at auth/token/lookup-self to steal the
 // operator's own live Bao client token via Field("id"). Must be denied by
 // policy before any Bao network call is made (the fake Bao server here has no
 // login/lookup-self handlers at all, so a passing test proves the read never
 // happened).
-func TestSecurityRegression_C2_BaoLookupSelf_DeniedEndToEnd(t *testing.T) {
+func TestSecurityRegression_BaoLookupSelf_DeniedEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	// Server with NO handlers registered: any request (login, lookup-self)
@@ -128,13 +127,13 @@ func TestSecurityRegression_C2_BaoLookupSelf_DeniedEndToEnd(t *testing.T) {
 	require.Error(t, cl.Get(ctx, types.NamespacedName{Name: "steal-token", Namespace: "tenant-a"}, &corev1.Secret{}))
 }
 
-// S-C3 (structural fix, D5): the review's attack set an attacker-chosen
-// providerURL/registrationPath/dcrTokenBaoPath to exfiltrate a Bao secret and
+// An attack that sets an attacker-chosen
+// providerURL/registrationPath/dcrTokenBaoPath could exfiltrate a Bao secret and
 // SSRF the operator. Those fields no longer exist on the API - dcrClient now
-// only references a provider *by name* from server-side config (D5). This
+// only references a provider *by name* from server-side config. This
 // test proves an unauthorized provider name is denied before any HTTP call,
 // using a registration server that would fail the test if hit.
-func TestSecurityRegression_C3_DcrUnknownProvider_DeniedEndToEnd(t *testing.T) {
+func TestSecurityRegression_DcrUnknownProvider_DeniedEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	hit := false
@@ -182,10 +181,10 @@ func TestSecurityRegression_C3_DcrUnknownProvider_DeniedEndToEnd(t *testing.T) {
 	require.Equal(t, "PolicyDenied", readyCondition(updated).Reason)
 }
 
-// S-H5 loop 2: rotation.maxAge below the 1h floor (or negative) must be
+// rotation.maxAge below the 1h floor (or negative) must be
 // rejected as a terminal error at Reconcile time, not silently accepted and
 // re-evaluated as "due" on every watch event.
-func TestSecurityRegression_H5_TinyMaxAge_RejectedEndToEnd(t *testing.T) {
+func TestSecurityRegression_TinyMaxAge_RejectedEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	claim := basicRandomClaim("tiny-maxage", "tenant-a", "tiny-maxage", "Always")
@@ -208,12 +207,12 @@ func TestSecurityRegression_H5_TinyMaxAge_RejectedEndToEnd(t *testing.T) {
 	require.Error(t, cl.Get(ctx, types.NamespacedName{Name: "tiny-maxage", Namespace: "tenant-a"}, &corev1.Secret{}))
 }
 
-// A-H2 / S-H5 loop 1: a dcrClient key in Always mode must reuse its existing
+// A dcrClient key in Always mode must reuse its existing
 // value across reconciles instead of registering a new OIDC client (and
 // rewriting the Secret, which would re-trigger Owns() and loop) every pass.
 // This drives two full Reconcile calls and asserts the registration endpoint
 // is hit at most once.
-func TestSecurityRegression_H5_DcrClientAlways_ReusedAcrossReconciles(t *testing.T) {
+func TestSecurityRegression_DcrClientAlways_ReusedAcrossReconciles(t *testing.T) {
 	ctx := context.Background()
 
 	registrations := 0
@@ -291,9 +290,9 @@ func TestSecurityRegression_H5_DcrClientAlways_ReusedAcrossReconciles(t *testing
 	firstValue := string(secret.Data["client"])
 	firstRV := secret.ResourceVersion
 
-	// Second reconcile: same claim, no rotation due. A pre-B7 controller would
+	// Second reconcile: same claim, no rotation due. A naive controller would
 	// treat dcrClient as non-reusable and register a brand new client here,
-	// rewriting the Secret and re-triggering Owns() forever (A-H2/S-H5 loop 1).
+	// rewriting the Secret and re-triggering Owns() forever.
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, 1, registrations, "second reconcile must NOT register a new client")

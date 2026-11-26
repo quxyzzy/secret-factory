@@ -1,7 +1,7 @@
 name: CI
 
-# Mirrors the GitLab pipeline: test and govulncheck, then build, SBOM and sign.
-# Tool images are pinned to the same digests in both.
+# Test and govulncheck, then build, SBOM and sign.
+# Tool images are pinned by digest.
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
   govulncheck:
     runs-on: ubuntu-latest
     container: golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab
-    # advisory, as allow_failure is in GitLab
+    # advisory: findings do not block the build
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

@@ -14,7 +14,7 @@ import (
 // GenerateCopy fetches a value from another secret based on the CopyGenerator spec.
 // Access is enforced in two layers: operator policy (deps.Policy.CopyAllowed) is the
 // source of truth and is always checked; the claim's own allowCopyFrom list can only
-// narrow further, never widen access the policy didn't already grant (S-C1).
+// narrow further, never widen access the policy didn't already grant.
 func GenerateCopy(ctx context.Context, deps Deps, spec *secretfactoryv1alpha1.CopyGenerator) (string, error) {
 	if !deps.Policy.CopyAllowed(deps.Namespace, spec.Namespace) {
 		return "", fmt.Errorf("%w: copy from namespace %q not allowed by policy", ErrPolicyDenied, spec.Namespace)

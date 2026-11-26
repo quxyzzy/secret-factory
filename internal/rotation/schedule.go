@@ -10,7 +10,7 @@ import (
 )
 
 // minRotationInterval is the smallest gap allowed between rotations, guarding against
-// misconfigured schedules/maxAges that would rotate secrets in a tight loop (A-M2/S-H5).
+// misconfigured schedules/maxAges that would rotate secrets in a tight loop.
 const minRotationInterval = time.Hour
 
 var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
@@ -50,7 +50,7 @@ func Validate(spec *secretfactoryv1alpha1.RotationSpec) error {
 
 // NeedsStamp reports whether a claim's rotation status has never recorded a rotation.
 // The controller should stamp LastRotation=now on the existing secret in this case,
-// rather than leaving it unset forever (which previously meant "never rotates" - A-M2).
+// rather than leaving it unset forever (which previously meant "never rotates").
 func NeedsStamp(status *secretfactoryv1alpha1.RotationStatus) bool {
 	return status == nil || status.LastRotation == nil
 }
@@ -65,7 +65,7 @@ func IsRotationDue(spec *secretfactoryv1alpha1.RotationSpec, status *secretfacto
 	now := time.Now()
 
 	// Never rotated: not due yet, but surface when the first rotation would land
-	// so the controller can requeue instead of never rotating (A-M2).
+	// so the controller can requeue instead of never rotating.
 	if status == nil || status.LastRotation == nil {
 		next, err := NextRotationTime(spec, now)
 		if err != nil {

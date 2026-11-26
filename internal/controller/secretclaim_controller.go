@@ -82,7 +82,7 @@ func classifyOwnership(secret *corev1.Secret, claim *secretfactoryv1alpha1.Secre
 // Reconcile implements the reconciliation loop for SecretClaim resources.
 // It is invoked whenever a SecretClaim or its related Secrets change.
 //
-// NOTE for B9: terminal-error claims (reconcile.TerminalError) only recover
+// NOTE: terminal-error claims (reconcile.TerminalError) only recover
 // when the spec or annotations change - resync-driven reconciles are expected
 // to be filtered by the For() predicates (GenerationChanged/AnnotationChanged).
 func (r *SecretClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reconcileErr error) {
@@ -160,7 +160,7 @@ func (r *SecretClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Existence check: the Secret cache is label-filtered to secretfactory.io/managed=true
-	// (D3), so a pre-existing unlabeled Secret is invisible to it. Fall back to the
+	// so a pre-existing unlabeled Secret is invisible to it. Fall back to the
 	// uncached APIReader on NotFound before concluding the secret doesn't exist.
 	secretKey := types.NamespacedName{Name: claim.Spec.SecretName, Namespace: claim.Namespace}
 	existingSecret := &corev1.Secret{}
@@ -421,7 +421,7 @@ func (r *SecretClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 // rotation even without spec.rotation configured), it stamps LastRotation=now and
 // increments RotationCount. When the secret already exists, rotation isn't due,
 // but a configured rotation has never been stamped (NeedsStamp), it stamps a
-// baseline LastRotation without rotating (A-M2: previously nil LastRotation meant
+// baseline LastRotation without rotating (previously nil LastRotation meant
 // "never rotates").
 func stampRotation(claim *secretfactoryv1alpha1.SecretClaim, secretExists, rotationDue, manualRotate bool) (reason, message string) {
 	hasSpec := claim.Spec.Rotation != nil

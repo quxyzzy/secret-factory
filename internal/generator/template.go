@@ -7,7 +7,7 @@ import (
 )
 
 // maxTemplateOutputBytes caps rendered template output to prevent OOM via
-// repeated references to large values (arch A-M6 / sec S-H1).
+// repeated references to large values.
 const maxTemplateOutputBytes = 1 << 20 // 1 MiB
 
 // templateKeyPattern matches {{.key}} / {{ .key }} placeholders. The leading
@@ -21,7 +21,7 @@ var (
 )
 
 // GenerateTemplate performs plain placeholder substitution on templateStr.
-// Only literal {{.key}} / {{ .key }} placeholders are supported (see D1) —
+// Only literal {{.key}} / {{ .key }} placeholders are supported —
 // no conditionals, loops, or functions. Any other "{{" sequence is a parse
 // error. Referencing a key absent from values is an error. Output is capped
 // at maxTemplateOutputBytes.

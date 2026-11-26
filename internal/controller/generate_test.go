@@ -159,7 +159,7 @@ func TestGenerateSecretData_SecretClass_CrossNamespaceRejected(t *testing.T) {
 	deps := generator.Deps{Reader: fakeClient, Policy: &config.Policy{}, Namespace: "default"}
 	_, err := GenerateSecretData(ctx, deps, fakeClient, claim, nil, false)
 	require.Error(t, err)
-	require.True(t, apierrors.IsNotFound(err), "expected a NotFound error since D4 only ever looks up the claim's own namespace, got: %v", err)
+	require.True(t, apierrors.IsNotFound(err), "expected a NotFound error since lookup only ever uses the claim's own namespace, got: %v", err)
 }
 
 func TestGenerateSecretData_CrossNamespaceCopy_DeniedWithoutConfigPolicy(t *testing.T) {
@@ -185,7 +185,7 @@ func TestGenerateSecretData_CrossNamespaceCopy_DeniedWithoutConfigPolicy(t *test
 		},
 	}
 
-	// No config policy grants default/other-ns copy - claim's own allowCopyFrom must not widen it (S-C1).
+	// No config policy grants default/other-ns copy - claim's own allowCopyFrom must not widen it.
 	deps := generator.Deps{Reader: fakeClient, Policy: &config.Policy{}, Namespace: "default", AllowCopyFrom: claim.Spec.Policy.AllowCopyFrom}
 	_, err := GenerateSecretData(ctx, deps, fakeClient, claim, nil, false)
 	require.Error(t, err)

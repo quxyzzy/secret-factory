@@ -22,7 +22,7 @@ type dcrResponse struct {
 }
 
 // GenerateDcrClient registers an OIDC Dynamic Client (RFC 7591) with a provider
-// resolved by name from operator policy config (D5), and returns a JSON string
+// resolved by name from operator policy config, and returns a JSON string
 // with client_id and client_secret.
 func GenerateDcrClient(ctx context.Context, deps Deps, spec *v1alpha1.DcrClientGenerator) (string, error) {
 	provider, ok := deps.Policy.DcrProvider(deps.Namespace, spec.Provider)
@@ -71,7 +71,7 @@ func GenerateDcrClient(ctx context.Context, deps Deps, spec *v1alpha1.DcrClientG
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDcrResponseBytes))
 
 	// Response body is never included in the error - it may carry sensitive
-	// provider-side detail (D6).
+	// provider-side detail.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("dcr: registration failed with status %d", resp.StatusCode)
 	}

@@ -182,9 +182,8 @@ func TestLoadExplicitEmptyDeniedNamespaces(t *testing.T) {
 	}
 }
 
-// Mirrors the homelab rollout ConfigMap shape (B13): policy.bao.paths set,
-// defaultPathPrefix key absent.
-func TestLoadHomelabShapedBaoPolicy(t *testing.T) {
+// A ConfigMap with policy.bao.paths set and no defaultPathPrefix key.
+func TestLoadBaoPolicyWithoutDefaultPrefix(t *testing.T) {
 	configPath := writeConfig(t, `policy:
   copy:
     authentik: [platform]

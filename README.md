@@ -10,7 +10,7 @@ You describe the secret you need in a `SecretClaim`, and SecretFactory creates a
 - **Lifecycle:** create-once or continuous reconciliation, scheduled or manual rotation, and automatic refresh when a copy source changes.
 - **Guardrails:** cross-namespace copies, OpenBao paths and registration providers are governed by operator-side policy that a claim author cannot widen.
 - **Delivery:** ordinary Kubernetes Secrets, or files mounted through an optional Secrets Store CSI Driver provider.
-- **Install:** `kubectl apply -k "github.com/quxyzzy/secret-factory?ref=v0.7.1"`
+- **Install:** `kubectl apply -k "github.com/quxyzzy/secret-factory?ref=${VERSION}"`, where `VERSION` is a release tag (see [Quick Start](#1-install-secretfactory)).
 - **Status:** the API is `v1alpha1` and may change between releases.
 
 ## Overview
@@ -40,16 +40,22 @@ Instead of embedding secret generation in application deployments or relying on 
 
 ### 1. Install SecretFactory
 
+Pick a release. This selects the newest tag; you can instead set `VERSION` to any tag from the repository's tags page.
+
+```bash
+VERSION=$(git ls-remote --tags --refs --sort=-version:refname https://github.com/quxyzzy/secret-factory 'v*' | head -n1 | sed 's|.*/||')
+```
+
 **Option A: plain manifest (quickest)**
 
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/quxyzzy/secret-factory/v0.7.1/deploy/install.yaml
+kubectl apply -f "https://raw.githubusercontent.com/quxyzzy/secret-factory/${VERSION}/deploy/install.yaml"
 ```
 
 **Option B: kustomize (recommended for GitOps and overlay workflows)**
 
 ```bash
-kubectl apply -k "github.com/quxyzzy/secret-factory?ref=v0.7.1"
+kubectl apply -k "github.com/quxyzzy/secret-factory?ref=${VERSION}"
 ```
 
 Both options deploy the controller and the provider DaemonSet in the `secretfactory-system` namespace. The namespace is labelled for the `privileged` Pod Security level because the provider uses a `hostPath` volume for its CSI socket.

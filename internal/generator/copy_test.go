@@ -84,7 +84,7 @@ func TestGenerateCopy_DeniedByConfigPolicy(t *testing.T) {
 	require.ErrorIs(t, err, ErrPolicyDenied)
 }
 
-// TestGenerateCopy_ClaimCannotWidenPolicy is the S-C1 attack scenario: a claim
+// TestGenerateCopy_ClaimCannotWidenPolicy is an attack scenario: a claim
 // lists an unauthorized namespace in its own allowCopyFrom, but operator config
 // policy never granted it - must still be denied.
 func TestGenerateCopy_ClaimCannotWidenPolicy(t *testing.T) {

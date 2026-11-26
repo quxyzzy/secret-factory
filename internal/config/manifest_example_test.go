@@ -8,7 +8,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// TestManifestConfigMapLoads makes sure manifests/configmap.yaml (B11's
+// TestManifestConfigMapLoads makes sure manifests/configmap.yaml (the
 // example config, shipped to operators) actually parses and validates
 // through Load - a change to the schema that silently breaks the shipped
 // example wouldn't otherwise be caught.

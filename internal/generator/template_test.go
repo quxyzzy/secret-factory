@@ -172,7 +172,7 @@ func TestGenerateTemplateUndefinedVariable(t *testing.T) {
 }
 
 // TestGenerateTemplateInvalidSyntax tests error on invalid template syntax
-// and other constructs disallowed by D1 (only plain {{.key}} substitution).
+// and other constructs that are disallowed (only plain {{.key}} substitution).
 func TestGenerateTemplateInvalidSyntax(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -274,8 +274,8 @@ func TestGenerateTemplateOutputSizeLimit(t *testing.T) {
 	}
 }
 
-// TestGenerateTemplateBaoClientCA verifies the exact live homelab template
-// (bao-client-ca) renders identically, including literal newlines.
+// TestGenerateTemplateBaoClientCA verifies that a CA bundle template renders
+// exactly, including literal newlines.
 func TestGenerateTemplateBaoClientCA(t *testing.T) {
 	tmpl := "{{.cnpg_ca_crt}}\n{{.pki_int_ca}}\n{{.root_ca}}\n"
 	values := map[string]string{
@@ -294,7 +294,7 @@ func TestGenerateTemplateBaoClientCA(t *testing.T) {
 }
 
 // TestTemplateDependencies tests the dependency extraction logic. Order is
-// first-appearance (D1), not alphabetical.
+// first-appearance, not alphabetical.
 func TestTemplateDependencies(t *testing.T) {
 	tests := []struct {
 		name      string

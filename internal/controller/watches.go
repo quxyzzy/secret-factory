@@ -13,7 +13,7 @@ import (
 
 // copySourcesIndexField indexes each SecretClaim by the external references its keys
 // need to react to: copy generator sources ("<ns>/<name>") and same-namespace
-// SecretClass refs ("class:<ns>/<name>", D4). One field carries both so a single
+// SecretClass refs ("class:<ns>/<name>"). One field carries both so a single
 // index serves the Secret watch (9.2) and the SecretClass watch (9.4).
 const copySourcesIndexField = "spec.copySources"
 
@@ -92,7 +92,7 @@ func mapSourceSecretToClaims(reader client.Reader) func(ctx context.Context, obj
 }
 
 // mapSecretClassToClaims enqueues every SecretClaim in the same namespace referencing
-// the changed SecretClass (D4: refs are always same-namespace).
+// the changed SecretClass (refs are always same-namespace).
 func mapSecretClassToClaims(reader client.Reader) func(ctx context.Context, obj client.Object) []reconcile.Request {
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
 		key := "class:" + obj.GetNamespace() + "/" + obj.GetName()

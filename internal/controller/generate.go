@@ -12,7 +12,7 @@ import (
 )
 
 // GenerateSecretData resolves every key of claim (inline generator or same-namespace
-// SecretClass, fetched via reader per D4) into a concrete generator.Generator, orders
+// SecretClass, fetched via reader) into a concrete generator.Generator, orders
 // them so template dependencies are generated first, and produces the secret data map.
 // Reusable generators (random, password, dcrClient) keep their value from existing
 // unless rotating is true, so Always-mode reconciles don't regenerate stable secrets.
@@ -83,7 +83,7 @@ func GenerateSecretData(
 
 // resolveGeneratorConfig returns the GeneratorConfig for a key, either inline or
 // resolved from a SecretClass. SecretClass lookups are always scoped to the claim's
-// own namespace (D4 is enforced by the API shape: SecretClassReference carries no
+// own namespace (this is enforced by the API shape: SecretClassReference carries no
 // namespace field), using reader rather than deps.Reader (which is the uncached
 // reader reserved for the copy generator's cross-namespace Secret reads).
 func resolveGeneratorConfig(ctx context.Context, reader client.Reader, key *secretfactoryv1alpha1.KeySpec, claimNamespace string) (*secretfactoryv1alpha1.GeneratorConfig, error) {
@@ -210,7 +210,7 @@ func detectCycle(names []string, deps map[string][]string) (string, bool) {
 }
 
 // generatorKind returns the metric label for a resolved key's generator kind,
-// matching the pre-B7 label values (random, password, template, copy, bao, dcrClient).
+// matching the earlier label values (random, password, template, copy, bao, dcrClient).
 func generatorKind(cfg *secretfactoryv1alpha1.GeneratorConfig) string {
 	switch {
 	case cfg.Random != nil:

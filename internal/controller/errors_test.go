@@ -95,7 +95,7 @@ func TestClassifyGenerationError(t *testing.T) {
 			require.Equal(t, tt.wantTerminal, terminal)
 			require.Equal(t, tt.wantReason, reason)
 			require.NotEmpty(t, message)
-			// D6: the coarse message must never leak the detailed error text
+			// The coarse message must never leak the detailed error text
 			// (namespaces, paths, secret names).
 			require.NotContains(t, message, "kv/data")
 			require.NotContains(t, message, "other-ns")

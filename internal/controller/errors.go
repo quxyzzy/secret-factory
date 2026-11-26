@@ -8,7 +8,7 @@ import (
 )
 
 // classifyGenerationError maps an error from GenerateSecretData (or claim spec
-// validation) to a coarse, non-sensitive status reason/message pair (D6) and
+// validation) to a coarse, non-sensitive status reason/message pair and
 // whether it's terminal (won't fix itself on retry). The detailed error is
 // logged separately by the caller - never put into status/events.
 func classifyGenerationError(err error) (terminal bool, reason, message string) {

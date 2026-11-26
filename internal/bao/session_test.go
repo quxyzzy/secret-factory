@@ -89,9 +89,9 @@ func TestSession_ReadKVv2_UnwrapsData(t *testing.T) {
 	assert.Equal(t, "supersecret", val)
 }
 
-// TestSession_ReadPKICertCA is the live constraint check: homelab's
-// platform/bao-client-ca claim reads pki/cert/ca and pki_int/cert/ca with key
-// "certificate". These responses have no "metadata" key, so the KV v2
+// TestSession_ReadPKICertCA covers claims that read pki/cert/ca and
+// pki_int/cert/ca with key "certificate", for example to build a CA bundle.
+// These responses have no "metadata" key, so the KV v2
 // unwrap rule must NOT trigger, and Field(data, "certificate") must return
 // the raw PEM from the top-level "data" map.
 func TestSession_ReadPKICertCA(t *testing.T) {
